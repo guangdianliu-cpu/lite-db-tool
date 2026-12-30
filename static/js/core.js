@@ -10,6 +10,7 @@ const LS = {
   editorHeight: APP_ID + '.editorHeight',
   pageSize: APP_ID + '.pageSize',
   lastConn: APP_ID + '.lastConn',
+  sidebarCollapsed: APP_ID + '.sidebarCollapsed',
 };
 
 const EXEC_HISTORY_LIMIT = 100;
@@ -24,6 +25,7 @@ const RESULT_OVERSCAN = 15;
 let serverInfo = null;
 let formDbType = 'oracle';
 let sidebarTab = 'conn';     // 'conn' | 'tables' | 'history'
+let sidebarCollapsed = false;
 let tableTypeFilter = 'ALL'; // 'ALL' | 'TABLE' | 'VIEW'
 let bottomTab = 'result';    // 'result' | 'struct'
 let structSubTab = 'columns';// 'columns' | 'indexes' | 'ddl'

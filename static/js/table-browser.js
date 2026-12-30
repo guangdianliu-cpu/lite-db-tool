@@ -3,6 +3,7 @@
 // ── Table Browser & Structure Inspector ────────────────
 
 function setSidebarTab(tab) {
+  if (sidebarCollapsed) setSidebarCollapsed(false);
   sidebarTab = ['conn', 'tables', 'history'].includes(tab) ? tab : 'conn';
   document.querySelectorAll('.sidebar-tab').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.tab === sidebarTab);

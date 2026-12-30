@@ -69,11 +69,30 @@ function renderSqlTabs() {
   const canClose = sqlTabs.length > 1;
   bar.innerHTML = sqlTabs.map(t => {
     const active = t.id === activeSqlTabId;
-    return `<div class="sql-tab${active ? ' active' : ''}" data-tab-id="${esc(t.id)}" title="${esc(t.title)}（双击重命名）">
+    return `<div class="sql-tab${active ? ' active' : ''}" data-tab-id="${esc(t.id)}" title="${esc(t.title)}（双击重命名，右键批量操作）">
       <span class="sql-tab-title">${esc(t.title)}</span>
       ${canClose ? `<span class="sql-tab-close" data-close-tab="${esc(t.id)}" title="关闭标签页">×</span>` : ''}
     </div>`;
-  }).join('') + `<button type="button" class="sql-tab-add" onclick="addSqlTab()" title="新建查询标签页（Ctrl+Alt+T）">＋</button>`;
+  }).join('');
+}
+
+function getTabSql(tab) {
+  if (!tab) return '';
+  return tab.id === activeSqlTabId ? editor.value : (tab.sql || '');
+}
+
+function applyActiveTabToEditor(tab) {
+  activeSqlTabId = tab.id;
+  editor.value = tab.sql;
+  renderSqlTabs();
+  syncEditorHighlight();
+  const pos = Math.min(tab.cursorStart || 0, editor.value.length);
+  const end = Math.min(tab.cursorEnd || pos, editor.value.length);
+  editor.focus();
+  editor.setSelectionRange(pos, end);
+  editor.scrollTop = tab.scrollTop || 0;
+  syncEditorScroll();
+  syncEditorCaret();
 }
 
 function switchSqlTab(id) {
@@ -81,17 +100,7 @@ function switchSqlTab(id) {
   saveSqlTabs();
   const target = sqlTabs.find(t => t.id === id);
   if (!target) return;
-  activeSqlTabId = target.id;
-  editor.value = target.sql;
-  renderSqlTabs();
-  syncEditorHighlight();
-  const pos = Math.min(target.cursorStart || 0, editor.value.length);
-  const end = Math.min(target.cursorEnd || pos, editor.value.length);
-  editor.focus();
-  editor.setSelectionRange(pos, end);
-  editor.scrollTop = target.scrollTop || 0;
-  syncEditorScroll();
-  syncEditorCaret();
+  applyActiveTabToEditor(target);
   saveSqlTabs();
 }
 
@@ -99,18 +108,21 @@ function addSqlTab(initialSql = '', customTitle = '') {
   saveSqlTabs();
   const tab = makeSqlTab(customTitle || nextSqlTabTitle(), initialSql);
   sqlTabs.push(tab);
-  activeSqlTabId = tab.id;
-  editor.value = tab.sql;
-  renderSqlTabs();
-  syncEditorHighlight();
-  editor.focus();
-  editor.setSelectionRange(tab.sql.length, tab.sql.length);
-  editor.scrollTop = 0;
-  syncEditorScroll();
-  syncEditorCaret();
+  applyActiveTabToEditor(tab);
   saveSqlTabs();
   const bar = $('sql-tabs-bar');
   bar.scrollLeft = bar.scrollWidth;
+}
+
+function duplicateSqlTab(id) {
+  saveSqlTabs();
+  const tab = sqlTabs.find(t => t.id === id);
+  if (!tab) return;
+  const copy = makeSqlTab(nextSqlTabTitle(), tab.sql || '');
+  const idx = sqlTabs.findIndex(t => t.id === id);
+  sqlTabs.splice(idx + 1, 0, copy);
+  applyActiveTabToEditor(copy);
+  saveSqlTabs();
 }
 
 function closeSqlTab(id) {
@@ -118,20 +130,99 @@ function closeSqlTab(id) {
   const idx = sqlTabs.findIndex(t => t.id === id);
   if (idx < 0) return;
   const tab = sqlTabs[idx];
-  const curSql = tab.id === activeSqlTabId ? editor.value : tab.sql;
+  const curSql = getTabSql(tab);
   if (curSql.trim() && !confirm(`关闭标签页「${tab.title}」？其中的 SQL 将不再保留。`)) return;
   sqlTabs.splice(idx, 1);
   if (activeSqlTabId === id) {
     const next = sqlTabs[Math.max(0, idx - 1)] || sqlTabs[0];
-    activeSqlTabId = next.id;
-    editor.value = next.sql;
-    syncEditorHighlight();
-    editor.focus();
-    editor.setSelectionRange(Math.min(next.cursorStart || 0, editor.value.length), Math.min(next.cursorEnd || 0, editor.value.length));
-    syncEditorCaret();
+    applyActiveTabToEditor(next);
+  } else {
+    renderSqlTabs();
   }
-  renderSqlTabs();
   saveSqlTabs();
+}
+
+function closeSqlTabsBatch(idsToClose, preferredActiveId = '') {
+  saveSqlTabs();
+  const closeSet = new Set(idsToClose);
+  const victims = sqlTabs.filter(t => closeSet.has(t.id));
+  if (!victims.length) return;
+  if (victims.length >= sqlTabs.length) {
+    closeAllSqlTabs();
+    return;
+  }
+  const nonEmpty = victims.filter(t => (t.sql || '').trim()).length;
+  if (nonEmpty > 0) {
+    const detail = nonEmpty === victims.length
+      ? `均包含 SQL 内容`
+      : `其中 ${nonEmpty} 个包含 SQL 内容`;
+    if (!confirm(`即将关闭 ${victims.length} 个标签页（${detail}），关闭后不再保留。确定继续吗？`)) return;
+  }
+  const oldActiveIdx = sqlTabs.findIndex(t => t.id === activeSqlTabId);
+  sqlTabs = sqlTabs.filter(t => !closeSet.has(t.id));
+  if (closeSet.has(activeSqlTabId)) {
+    const next = sqlTabs.find(t => t.id === preferredActiveId)
+      || sqlTabs[Math.min(oldActiveIdx, sqlTabs.length - 1)]
+      || sqlTabs[0];
+    applyActiveTabToEditor(next);
+  } else {
+    renderSqlTabs();
+  }
+  saveSqlTabs();
+  toast(`已关闭 ${victims.length} 个标签页`);
+}
+
+function closeOtherSqlTabs(id) {
+  const ids = sqlTabs.filter(t => t.id !== id).map(t => t.id);
+  closeSqlTabsBatch(ids, id);
+}
+
+function closeLeftSqlTabs(id) {
+  const idx = sqlTabs.findIndex(t => t.id === id);
+  if (idx <= 0) return;
+  closeSqlTabsBatch(sqlTabs.slice(0, idx).map(t => t.id), id);
+}
+
+function closeRightSqlTabs(id) {
+  const idx = sqlTabs.findIndex(t => t.id === id);
+  if (idx < 0 || idx >= sqlTabs.length - 1) return;
+  closeSqlTabsBatch(sqlTabs.slice(idx + 1).map(t => t.id), id);
+}
+
+function closeEmptySqlTabs() {
+  saveSqlTabs();
+  const emptyTabs = sqlTabs.filter(t => !(t.sql || '').trim());
+  if (!emptyTabs.length) {
+    toast('没有空白标签页');
+    return;
+  }
+  // Keep at least one tab (prefer active tab if all tabs are empty).
+  let victims = emptyTabs;
+  if (emptyTabs.length === sqlTabs.length) {
+    victims = emptyTabs.filter(t => t.id !== activeSqlTabId);
+    if (!victims.length) {
+      toast('仅剩 1 个空白标签页');
+      return;
+    }
+  }
+  closeSqlTabsBatch(victims.map(t => t.id), activeSqlTabId);
+}
+
+function closeAllSqlTabs() {
+  saveSqlTabs();
+  const nonEmpty = sqlTabs.filter(t => (t.sql || '').trim()).length;
+  if (sqlTabs.length === 1 && nonEmpty === 0) {
+    toast('已是单个空白标签页');
+    return;
+  }
+  if (nonEmpty > 0) {
+    if (!confirm(`即将关闭全部 ${sqlTabs.length} 个标签页（其中 ${nonEmpty} 个包含 SQL 内容），并新建空白标签页。确定继续吗？`)) return;
+  }
+  const fresh = makeSqlTab('查询 1', '');
+  sqlTabs = [fresh];
+  applyActiveTabToEditor(fresh);
+  saveSqlTabs();
+  toast('已关闭全部标签页');
 }
 
 function renameSqlTab(id) {
@@ -144,6 +235,81 @@ function renameSqlTab(id) {
   tab.title = trimmed.slice(0, 32);
   renderSqlTabs();
   saveSqlTabs();
+}
+
+let sqlTabMenuTargetId = '';
+let sqlTabMenuOpenFromBtn = false;
+
+function closeSqlTabMenu() {
+  const menu = $('sql-tab-menu');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  sqlTabMenuTargetId = '';
+  sqlTabMenuOpenFromBtn = false;
+  const btn = $('btn-sql-tabs-menu');
+  if (btn) {
+    btn.classList.remove('open');
+    btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function openSqlTabMenu(targetTabId, x, y, { fromButton = false } = {}) {
+  saveSqlTabs();
+  const idx = sqlTabs.findIndex(t => t.id === targetTabId);
+  if (idx < 0) return;
+  const total = sqlTabs.length;
+  const leftCount = idx;
+  const rightCount = total - 1 - idx;
+  const otherCount = total - 1;
+  const emptyTabs = sqlTabs.filter(t => !(t.sql || '').trim());
+  const closableEmpty = emptyTabs.length === total ? Math.max(0, total - 1) : emptyTabs.length;
+  const canCloseAll = total > 1 || Boolean((sqlTabs[0].sql || '').trim());
+
+  sqlTabMenuTargetId = targetTabId;
+  sqlTabMenuOpenFromBtn = fromButton;
+
+  const menu = $('sql-tab-menu');
+  const item = (action, label, { count = null, disabled = false, danger = false } = {}) =>
+    `<button type="button" class="tab-ctx-item${danger ? ' danger' : ''}" role="menuitem" data-tab-action="${action}"${disabled ? ' disabled' : ''}><span>${label}</span>${count !== null ? `<span class="tab-ctx-count">${count}</span>` : ''}</button>`;
+
+  menu.innerHTML = [
+    item('rename', '重命名标签页'),
+    item('duplicate', '复制标签页'),
+    '<div class="tab-ctx-sep"></div>',
+    item('close', fromButton ? '关闭当前标签' : '关闭此标签', { disabled: total <= 1 }),
+    item('close-others', '关闭其他标签', { count: otherCount, disabled: otherCount === 0 }),
+    item('close-left', '关闭左侧标签', { count: leftCount, disabled: leftCount === 0 }),
+    item('close-right', '关闭右侧标签', { count: rightCount, disabled: rightCount === 0 }),
+    item('close-empty', '关闭空白标签', { count: closableEmpty, disabled: closableEmpty === 0 }),
+    '<div class="tab-ctx-sep"></div>',
+    item('close-all', '关闭全部标签', { count: total, disabled: !canCloseAll, danger: true }),
+  ].join('');
+
+  menu.hidden = false;
+  const pad = 8;
+  const mw = menu.offsetWidth || 190;
+  const mh = menu.offsetHeight || 260;
+  const left = Math.max(pad, Math.min(x, window.innerWidth - mw - pad));
+  const top = Math.max(pad, Math.min(y, window.innerHeight - mh - pad));
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+
+  const btn = $('btn-sql-tabs-menu');
+  if (btn) {
+    btn.classList.toggle('open', fromButton);
+    btn.setAttribute('aria-expanded', fromButton ? 'true' : 'false');
+  }
+}
+
+function toggleSqlTabMenuFromButton(e) {
+  e.stopPropagation();
+  const menu = $('sql-tab-menu');
+  if (!menu.hidden && sqlTabMenuOpenFromBtn) {
+    closeSqlTabMenu();
+    return;
+  }
+  const rect = e.currentTarget.getBoundingClientRect();
+  openSqlTabMenu(activeSqlTabId, rect.left, rect.bottom + 4, { fromButton: true });
 }
 
 $('sql-tabs-bar').addEventListener('click', (e) => {
@@ -161,6 +327,42 @@ $('sql-tabs-bar').addEventListener('dblclick', (e) => {
   const tabEl = e.target.closest('.sql-tab');
   if (tabEl) renameSqlTab(tabEl.dataset.tabId);
 });
+
+$('sql-tabs-bar').addEventListener('contextmenu', (e) => {
+  const tabEl = e.target.closest('.sql-tab');
+  if (!tabEl) return;
+  e.preventDefault();
+  openSqlTabMenu(tabEl.dataset.tabId, e.clientX, e.clientY);
+});
+
+$('sql-tab-menu').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-tab-action]');
+  if (!btn || btn.disabled) return;
+  const action = btn.dataset.tabAction;
+  const targetId = sqlTabMenuTargetId;
+  closeSqlTabMenu();
+  if (action === 'rename') renameSqlTab(targetId);
+  else if (action === 'duplicate') duplicateSqlTab(targetId);
+  else if (action === 'close') closeSqlTab(targetId);
+  else if (action === 'close-others') closeOtherSqlTabs(targetId);
+  else if (action === 'close-left') closeLeftSqlTabs(targetId);
+  else if (action === 'close-right') closeRightSqlTabs(targetId);
+  else if (action === 'close-empty') closeEmptySqlTabs();
+  else if (action === 'close-all') closeAllSqlTabs();
+});
+
+document.addEventListener('click', (e) => {
+  const menu = $('sql-tab-menu');
+  if (menu.hidden) return;
+  if (!menu.contains(e.target) && !e.target.closest('#btn-sql-tabs-menu')) {
+    closeSqlTabMenu();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeSqlTabMenu();
+});
+$('sql-tabs-bar').addEventListener('scroll', closeSqlTabMenu);
+window.addEventListener('resize', closeSqlTabMenu);
 
 function loadExecHistory() {
   try {

@@ -1,6 +1,25 @@
 // Draggable editor/result splitter and application startup.
 
-// ── Layout: draggable split between editor and results ─
+// ── Layout: sidebar collapse & editor/result splitter ──
+
+function setSidebarCollapsed(collapsed, save = true) {
+  sidebarCollapsed = Boolean(collapsed);
+  const ws = $('workspace');
+  if (ws) ws.classList.toggle('sidebar-collapsed', sidebarCollapsed);
+  if (save) lsSet(LS.sidebarCollapsed, sidebarCollapsed ? '1' : '0');
+  setEditorHeight(editorBox.offsetHeight, false);
+}
+
+function toggleSidebar(force) {
+  setSidebarCollapsed(typeof force === 'boolean' ? force : !sidebarCollapsed, true);
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === '\\' || e.code === 'Backslash')) {
+    e.preventDefault();
+    toggleSidebar();
+  }
+});
 
 const MIN_EDITOR = 90;
 const MIN_RESULT = 180;
@@ -43,6 +62,7 @@ function setEditorHeight(h, save) {
 // ── Startup ────────────────────────────────────────────
 
 (async function init() {
+  if (lsGet(LS.sidebarCollapsed) === '1') setSidebarCollapsed(true, false);
   loadSqlTabs();
   loadExecHistory();
   const savedH = parseInt(lsGet(LS.editorHeight) || '', 10);
