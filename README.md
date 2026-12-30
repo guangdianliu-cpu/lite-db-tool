@@ -138,10 +138,24 @@ python3 run.py --stop
 
 ```text
 .
-├── app.py                  # FastAPI 服务、连接管理、Oracle/MySQL 查询与元数据接口
-├── pg_backend.py           # PostgreSQL 连接池、流式分页、元数据与 DDL 后端模块
+├── app.py                  # FastAPI 应用装配：中间件、错误处理、静态文件、/api/shutdown
 ├── run.py                  # 跨平台启动器（单实例检测、端口重试、日志轮转、远程停止）
-├── static/index.html       # 零构建单页前端（DataGrip 风格编辑器、表结构浏览、多标签与历史）
+├── dbtool/                 # 后端包
+│   ├── config.py           #   路径与可调参数（连接池、超时、缓存、导出上限）
+│   ├── drivers.py          #   可选驱动加载：Oracle Instant Client / PyMySQL / psycopg
+│   ├── errors.py           #   ToolError 与 Oracle/MySQL/PG 常见错误中文提示
+│   ├── models.py           #   请求模型
+│   ├── history.py          #   已保存连接（connections.json）
+│   ├── pools.py            #   底层连接建立与定时等待连接池（Oracle / MySQL / PostgreSQL）
+│   ├── sessions.py         #   热连接池 LRU 缓存、当前会话、Schema 缓存与运行中查询登记
+│   ├── sqlutil.py          #   SQL 分类、单元格格式化等通用工具
+│   ├── routes.py           #   /api/* 路由：校验参数后分发到各数据库后端
+│   └── backends/           #   oracle.py / mysql.py / postgres.py：元数据、源码、执行、导出
+├── static/                 # 零构建单页前端（无打包，按顺序加载的普通 <script>）
+│   ├── index.html          #   页面骨架
+│   ├── css/app.css         #   样式
+│   └── js/                 #   core → sql-parse → connection → sql-tabs → table-browser → object-source
+│                           #   → execute → result-actions → sql-lexer → editor-highlight → autocomplete → editor → main
 ├── start.bat / stop.bat    # Windows 一键后台启停脚本
 ├── autostart*.bat / .ps1   # Windows 计划任务开机自启脚本
 ├── docs/                   # README 脱敏演示截图

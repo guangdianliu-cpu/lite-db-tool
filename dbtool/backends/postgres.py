@@ -1,49 +1,27 @@
-"""PostgreSQL backend support for DB Tool (optional dependency: psycopg[binary])."""
+"""PostgreSQL backend: schema, table detail, routine source, execute and export."""
 
 from __future__ import annotations
 
-import threading
 import time
 import uuid
-from contextlib import contextmanager
-from typing import Any, Callable, Iterator
+from typing import Any
 
-try:
-    import psycopg
+from dbtool.config import EXPORT_MAX_ROWS, PG_COUNT_TIMEOUT_MS
+from dbtool.errors import ToolError, db_error
+from dbtool.models import SqlQuery
+from dbtool.sessions import RUNNING, RUNNING_LOCK, Session, pooled_pg_connection
+from dbtool.sqlutil import (
+    SCHEMA_CHANGE_KEYWORDS,
+    elapsed_ms,
+    export_cell,
+    fmt_int,
+    fmt_size,
+    grid_cell,
+    is_numeric,
+    skip_rows,
+)
 
-    PG_ERROR = ""
-except Exception as exc:  # noqa: BLE001 — Oracle & MySQL still work without psycopg
-    psycopg = None  # type: ignore[assignment]
-    PG_ERROR = str(exc)
-
-PG_QUERY_KEYWORDS = {"SELECT", "WITH", "SHOW", "EXPLAIN", "VALUES", "TABLE"}
 PG_STREAMABLE_KEYWORDS = {"SELECT", "WITH", "VALUES", "TABLE"}
-PG_COUNT_TIMEOUT_MS = 3000
-
-PG_ERROR_HINTS = {
-    "28P01": "用户名或密码错误",
-    "28000": "认证失败：检查用户名、密码或 pg_hba.conf 访问权限",
-    "3D000": "数据库不存在：检查数据库名称拼写",
-    "53300": "数据库连接数已满，稍后再试",
-    "57014": "已取消执行",
-    "42P01": "表或视图不存在：检查表名拼写、大小写，或是否需要加 schema 前缀（如 public.表名）",
-    "42703": "字段名不存在：检查列名拼写，以及表别名是否写对",
-    "42702": "列名不明确：多表查询时给同名列加上表别名前缀",
-    "42601": "SQL 语法错误：检查关键字、逗号、引号或是否多写了分号",
-    "42501": "权限不足：当前账号没有执行该操作的权限",
-    "23505": "违反唯一约束：已存在相同主键 / 唯一键的数据",
-    "23502": "不能插入空值：有必填字段没有给值",
-    "23503": "违反外键约束：引用的父记录不存在或仍有子记录引用",
-    "22001": "值太长，超出字段长度",
-    "22003": "数值超出字段范围",
-    "22P02": "数据格式不正确（如数字、日期或 UUID 格式不匹配）",
-    "22012": "除数为零",
-    "42803": "不是 GROUP BY 表达式：SELECT 里的非聚合列要写进 GROUP BY",
-    "42883": "函数或操作符不存在：检查参数类型是否需要显式转换",
-    "55P03": "资源正忙：数据被其他会话锁住了，稍后再试",
-    "40P01": "发生死锁，请重新执行",
-    "21000": "子查询返回了多行：把 = 换成 IN，或者让子查询只返回一行",
-}
 
 _PG_OID_TYPES = {
     16: "BOOL",
@@ -79,34 +57,6 @@ _PG_OID_TYPES = {
 }
 
 
-def is_pg_error(exc: Exception) -> bool:
-    return psycopg is not None and isinstance(exc, psycopg.Error)
-
-
-def parse_pg_error(exc: Exception) -> tuple[str, str, str, str]:
-    """Return (message, code, raw, db_code) for a PostgreSQL exception."""
-    raw = str(exc).strip() or exc.__class__.__name__
-    sqlstate = getattr(exc, "sqlstate", None) or ""
-    db_code = f"PG-{sqlstate}" if sqlstate else ""
-    if sqlstate == "57014":
-        return "已取消执行", "cancelled", raw, db_code
-    hint = PG_ERROR_HINTS.get(sqlstate, "")
-    if not hint:
-        low = raw.lower()
-        if "timeout expired" in low or "timed out" in low:
-            hint = "连接超时：检查网络 / VPN，以及主机和端口"
-        elif "could not translate host name" in low or "name or service not known" in low:
-            hint = "找不到主机：主机名或 IP 写错了"
-        elif "connection refused" in low or "could not connect" in low:
-            hint = "连不上 PostgreSQL：检查网络 / VPN，以及主机和端口"
-        elif "password authentication failed" in low:
-            hint = "用户名或密码错误"
-        elif "does not exist" in low and "database" in low:
-            hint = "数据库不存在：检查数据库名称拼写"
-    first_line = raw.splitlines()[0]
-    return hint or first_line, "db_error", raw, db_code
-
-
 def pg_column_type(desc: Any) -> str:
     type_code = getattr(desc, "type_code", None)
     if type_code is None and isinstance(desc, (tuple, list)) and len(desc) > 1:
@@ -118,143 +68,7 @@ def quote_pg_ident(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def open_pg_connection(conn: Any, connect_timeout_s: int, error_cls: type[Exception]):
-    if psycopg is None:
-        raise error_cls(
-            '未安装 PostgreSQL 驱动（psycopg），请先运行：python -m pip install "psycopg[binary]"',
-            code="driver_missing",
-        )
-    return psycopg.connect(
-        host=conn.host.strip(),
-        port=int(conn.port or 5432),
-        user=conn.user.strip(),
-        password=conn.password,
-        dbname=conn.database.strip() or "postgres",
-        connect_timeout=connect_timeout_s,
-        autocommit=False,
-    )
-
-
-def _close_pg_quietly(db: Any) -> None:
-    try:
-        db.close()
-    except Exception:  # noqa: BLE001
-        pass
-
-
-class PostgresPool:
-    """Small thread-safe timed-wait connection pool for PostgreSQL."""
-
-    def __init__(
-        self,
-        conn: Any,
-        max_size: int,
-        wait_timeout: float,
-        connect_timeout_s: int,
-        error_cls: type[Exception],
-    ):
-        self.conn_info = conn
-        self.max_size = max_size
-        self.wait_timeout = wait_timeout
-        self.connect_timeout_s = connect_timeout_s
-        self.error_cls = error_cls
-        self._cond = threading.Condition()
-        self._idle: list[Any] = []
-        self._in_use = 0
-        self._closed = False
-
-    def acquire(self):
-        deadline = time.monotonic() + self.wait_timeout
-        reuse = None
-        with self._cond:
-            while True:
-                if self._closed:
-                    raise self.error_cls("连接已关闭，请重新连接", status=409, code="no_session")
-                if self._idle:
-                    reuse = self._idle.pop()
-                    self._in_use += 1
-                    break
-                if self._in_use < self.max_size:
-                    self._in_use += 1
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise self.error_cls(
-                        "连接都在忙（可能有慢查询在跑），稍后再试，或者先取消正在执行的查询",
-                        code="db_error",
-                    )
-                self._cond.wait(timeout=remaining)
-
-        try:
-            if reuse is not None:
-                if not getattr(reuse, "closed", False):
-                    try:
-                        with reuse.cursor() as cur:
-                            cur.execute("SELECT 1")
-                            cur.fetchone()
-                        reuse.rollback()
-                        return reuse
-                    except Exception:  # noqa: BLE001
-                        _close_pg_quietly(reuse)
-                else:
-                    _close_pg_quietly(reuse)
-            return open_pg_connection(self.conn_info, self.connect_timeout_s, self.error_cls)
-        except Exception:
-            with self._cond:
-                self._in_use = max(0, self._in_use - 1)
-                self._cond.notify()
-            raise
-
-    def release(self, db: Any, discard: bool = False) -> None:
-        if not discard and not getattr(db, "closed", False):
-            try:
-                db.rollback()
-            except Exception:  # noqa: BLE001
-                discard = True
-        else:
-            discard = True
-
-        should_close = discard
-        with self._cond:
-            self._in_use = max(0, self._in_use - 1)
-            if not discard and not self._closed:
-                self._idle.append(db)
-            else:
-                should_close = True
-            self._cond.notify()
-        if should_close:
-            _close_pg_quietly(db)
-
-    def close(self, force: bool = True) -> None:  # noqa: ARG002
-        with self._cond:
-            self._closed = True
-            idle = self._idle[:]
-            self._idle.clear()
-            self._cond.notify_all()
-        for db in idle:
-            _close_pg_quietly(db)
-
-
-@contextmanager
-def pooled_pg_connection(session: Any) -> Iterator[tuple[Any, Callable[[], None]]]:
-    db = session.pool.acquire()
-    discard = False
-
-    def mark_discard() -> None:
-        nonlocal discard
-        discard = True
-
-    try:
-        yield db, mark_discard
-    except Exception:
-        if getattr(db, "closed", False):
-            discard = True
-        raise
-    finally:
-        session.pool.release(db, discard=discard)
-
-
-def get_schema_postgres(session: Any) -> dict[str, Any]:
+def get_schema(session: Session) -> dict[str, Any]:
     with pooled_pg_connection(session) as (db, _):
         with db.cursor() as cur:
             cur.execute(
@@ -405,13 +219,12 @@ def get_schema_postgres(session: Any) -> dict[str, Any]:
         }
 
 
-def get_object_source_postgres(
-    session: Any,
+def get_object_source(
+    session: Session,
     owner: str,
     name: str,
     obj_type: str,
-    oid_str: str,
-    error_cls: type[Exception],
+    oid_str: str = "",
 ) -> dict[str, Any]:
     otype = (obj_type or "").strip().upper()
     with pooled_pg_connection(session) as (db, _):
@@ -446,7 +259,7 @@ def get_object_source_postgres(
                     )
                 row = cur.fetchone()
                 if not row:
-                    raise error_cls(f"找不到触发器：{name}", status=404, code="not_found")
+                    raise ToolError(f"找不到触发器：{name}", status=404, code="not_found")
                 _oid, exact_schema, exact_name, relname, enabled, tdef = row
                 status = "DISABLED" if enabled == "D" else "VALID"
                 src = str(tdef or "").strip()
@@ -505,7 +318,7 @@ def get_object_source_postgres(
                 )
             row = cur.fetchone()
             if not row:
-                raise error_cls(f"找不到函数或存储过程：{name}", status=404, code="not_found")
+                raise ToolError(f"找不到函数或存储过程：{name}", status=404, code="not_found")
             _oid, exact_schema, exact_name, prokind, lanname, ret_type, args_str, fdef, cmt = row
             kind = "PROCEDURE" if prokind == "p" else "FUNCTION"
             src = str(fdef or "").strip()
@@ -531,14 +344,7 @@ def get_object_source_postgres(
             }
 
 
-def get_table_detail_postgres(
-    session: Any,
-    owner: str,
-    tbl: str,
-    fmt_int: Callable[[Any], str],
-    fmt_size: Callable[[Any], str],
-    error_cls: type[Exception],
-) -> dict[str, Any]:
+def get_table_detail(session: Session, owner: str, tbl: str) -> dict[str, Any]:
     with pooled_pg_connection(session) as (db, _):
         with db.cursor() as cur:
             if owner:
@@ -577,7 +383,7 @@ def get_table_detail_postgres(
             row = cur.fetchone()
             if not row:
                 label = f"{owner}.{tbl}" if owner else tbl
-                raise error_cls(f"找不到表或视图：{label}", status=404, code="not_found")
+                raise ToolError(f"找不到表或视图：{label}", status=404, code="not_found")
 
             oid, exact_schema, exact_name, relkind, raw_cmt, reltuples = row
             obj_type = "VIEW" if relkind in ("v", "m") else "TABLE"
@@ -786,20 +592,7 @@ def _count_rows_pg(db: Any, sql: str) -> int | None:
         return None
 
 
-def execute_postgres(
-    session: Any,
-    query: Any,
-    sql: str,
-    keyword: str,
-    running_map: dict[str, dict[str, Any]],
-    running_lock: threading.Lock,
-    skip_rows: Callable[[Any, int], int],
-    grid_cell: Callable[[Any], str | None],
-    is_numeric: Callable[[str], bool],
-    elapsed_ms: Callable[[float], int],
-    error_cls: type[Exception],
-    db_error_fn: Callable[[Exception, str], Exception],
-) -> dict[str, Any]:
+def execute(session: Session, query: SqlQuery, sql: str, keyword: str) -> dict[str, Any]:
     page = query.page
     page_size = query.page_size
     offset = (page - 1) * page_size
@@ -809,8 +602,8 @@ def execute_postgres(
     try:
         with pooled_pg_connection(session) as (db, mark_discard):
             if query.request_id:
-                with running_lock:
-                    running_map[query.request_id] = {"db_type": "postgres", "db": db}
+                with RUNNING_LOCK:
+                    RUNNING[query.request_id] = {"db_type": "postgres", "db": db}
             try:
                 if streamable:
                     cur_name = f"dbtool_{uuid.uuid4().hex[:10]}"
@@ -832,8 +625,12 @@ def execute_postgres(
                         affected = cur.rowcount
                         db.commit()
                         cur.close()
-                        if keyword in {"CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "RENAME", "COMMENT"}:
-                            msg = "备注更新成功（已提交）" if keyword == "COMMENT" else f"DDL（{keyword}）执行成功（已提交）"
+                        if keyword in SCHEMA_CHANGE_KEYWORDS:
+                            msg = (
+                                "备注更新成功（已提交）"
+                                if keyword == "COMMENT"
+                                else f"DDL（{keyword}）执行成功（已提交）"
+                            )
                             return {
                                 "kind": "ddl",
                                 "columns": [],
@@ -873,12 +670,12 @@ def execute_postgres(
                     total = None
             finally:
                 if query.request_id:
-                    with running_lock:
-                        running_map.pop(query.request_id, None)
-    except error_cls:
+                    with RUNNING_LOCK:
+                        RUNNING.pop(query.request_id, None)
+    except ToolError:
         raise
     except Exception as exc:  # noqa: BLE001
-        raise db_error_fn(exc, "postgres") from exc
+        raise db_error(exc, "postgres") from exc
 
     total_pages = (total + page_size - 1) // page_size if total is not None else None
     return {
@@ -898,13 +695,12 @@ def execute_postgres(
     }
 
 
-def export_postgres(
-    session: Any,
+def export(
+    session: Session,
     sql: str,
     keyword: str,
     writer: Any,
-    export_cell: Callable[[Any], str],
-    max_rows: int,
+    max_rows: int = EXPORT_MAX_ROWS,
 ) -> tuple[int, bool]:
     count = 0
     truncated = False
