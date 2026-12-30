@@ -282,6 +282,7 @@ class ConnInfo(BaseModel):
     user: str = ""
     # Empty → use the password saved for the same target.
     password: str = ""
+    read_only: bool = False
 
     @field_validator("db_type", mode="before")
     @classmethod
@@ -361,6 +362,7 @@ def _normalize_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
             "database": database,
             "user": user,
             "password": raw.get("password") or "",
+            "read_only": bool(raw.get("read_only", False)),
         }
 
     sid = str(raw.get("sid") or raw.get("service") or raw.get("database") or "").strip()
@@ -376,6 +378,7 @@ def _normalize_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
         "sid": sid,
         "user": user,
         "password": raw.get("password") or "",
+        "read_only": bool(raw.get("read_only", False)),
     }
 
 
@@ -456,6 +459,7 @@ def save_history(conn: ConnInfo) -> None:
                 "database": target["database"],
                 "user": target["user"],
                 "password": conn.password,
+                "read_only": bool(conn.read_only),
             }
         else:
             entry = {
@@ -466,6 +470,7 @@ def save_history(conn: ConnInfo) -> None:
                 "sid": target["sid"],
                 "user": target["user"],
                 "password": conn.password,
+                "read_only": bool(conn.read_only),
             }
 
         # Reconnect without typing a name: keep the previous custom name for same target.
@@ -656,7 +661,12 @@ class Session:
         return f"{self.conn.user.strip()}@{self.conn.sid.strip()}"
 
     def describe(self) -> dict[str, Any]:
-        return {"session_id": self.id, "name": self.name, **_target(self.conn)}
+        return {
+            "session_id": self.id,
+            "name": self.name,
+            "read_only": bool(self.conn.read_only),
+            **_target(self.conn),
+        }
 
 
 SESSION: Session | None = None
@@ -866,7 +876,10 @@ atexit.register(close_pool)
 
 _LEADING_NOISE_ORACLE = re.compile(r"^(?:\s+|--[^\n]*|/\*.*?\*/)+", re.S)
 _LEADING_NOISE_MYSQL = re.compile(r"^(?:\s+|(?:--|#)[^\n]*|/\*.*?\*/)+", re.S)
-_BLOCKED = {"DROP", "ALTER", "CREATE", "TRUNCATE", "GRANT", "REVOKE", "RENAME"}
+_DDL_KEYWORDS = {"CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "RENAME"}
+_HIGH_RISK_DDL = {"DROP", "TRUNCATE", "GRANT", "REVOKE", "RENAME"}
+_SCHEMA_CHANGE_KEYWORDS = _DDL_KEYWORDS | {"COMMENT"}
+_READ_ONLY_KEYWORDS = {"SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "VALUES", "TABLE"}
 _QUERY_KEYWORDS_ORACLE = {"SELECT", "WITH"}
 _QUERY_KEYWORDS_MYSQL = {"SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXPLAIN"}
 _STRINGS_AND_COMMENTS_ORACLE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.S)
@@ -1256,17 +1269,29 @@ def _get_schema_oracle(session: Session) -> dict[str, Any]:
             SELECT o.OBJECT_NAME, o.OBJECT_TYPE, c.COMMENTS
             FROM USER_OBJECTS o
             LEFT JOIN USER_TAB_COMMENTS c ON c.TABLE_NAME = o.OBJECT_NAME
-            WHERE o.OBJECT_TYPE IN ('TABLE', 'VIEW')
+            WHERE o.OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
             ORDER BY o.OBJECT_TYPE, o.OBJECT_NAME
             """
         )
+        seen_t: set[str] = set()
         for name, obj_type, cmt in cur:
+            norm_type = "MVIEW" if obj_type == "MATERIALIZED VIEW" else obj_type
+            # Materialized views also have a backing TABLE object in USER_OBJECTS; prefer MVIEW tag.
+            if name in seen_t:
+                if norm_type == "MVIEW":
+                    for item in tables:
+                        if item["name"] == name:
+                            item["type"] = "MVIEW"
+                            item["label"] = f"{name} [M]"
+                            break
+                continue
+            seen_t.add(name)
             tables.append(
                 {
                     "name": name,
-                    "type": obj_type,
+                    "type": norm_type,
                     "comment": (cmt or "").strip(),
-                    "label": f"{name} [{obj_type[:1]}]",
+                    "label": f"{name} [{norm_type[:1]}]",
                 }
             )
 
@@ -1314,6 +1339,40 @@ def _get_schema_oracle(session: Session) -> dict[str, Any]:
         except Exception:  # noqa: BLE001 — optional key hints
             pass
 
+        routines: list[dict[str, Any]] = []
+        try:
+            cur.execute(
+                """
+                SELECT OBJECT_NAME, OBJECT_TYPE, STATUS
+                FROM USER_OBJECTS
+                WHERE OBJECT_TYPE IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER')
+                ORDER BY OBJECT_TYPE, OBJECT_NAME
+                """
+            )
+            pkg_bodies: dict[str, str] = {}
+            raw_routines: list[tuple[str, str, str]] = []
+            for oname, otype, ostatus in cur.fetchall():
+                if otype == "PACKAGE BODY":
+                    pkg_bodies[oname] = str(ostatus or "VALID")
+                else:
+                    raw_routines.append((oname, otype, str(ostatus or "VALID")))
+            for oname, otype, ostatus in raw_routines:
+                has_body = otype == "PACKAGE" and oname in pkg_bodies
+                status = ostatus
+                if has_body and pkg_bodies[oname] != "VALID":
+                    status = pkg_bodies[oname]
+                routines.append(
+                    {
+                        "name": oname,
+                        "type": otype,
+                        "status": status,
+                        "has_body": has_body,
+                        "comment": "",
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
         cur.close()
         return {
             "tables": tables,
@@ -1321,12 +1380,13 @@ def _get_schema_oracle(session: Session) -> dict[str, Any]:
             "comments": comments,
             "col_types": col_types,
             "col_keys": col_keys,
+            "routines": routines,
         }
 
 
 def _get_schema_mysql(session: Session) -> dict[str, Any]:
     if not session.conn.database.strip():
-        return {"tables": [], "columns": {}, "comments": {}, "col_types": {}, "col_keys": {}}
+        return {"tables": [], "columns": {}, "comments": {}, "col_types": {}, "col_keys": {}, "routines": []}
     with pooled_mysql_connection(session) as (db, _):
         cur = db.cursor()
 
@@ -1377,6 +1437,47 @@ def _get_schema_mysql(session: Session) -> dict[str, Any]:
             if cmt:
                 comments.setdefault(tname, {})[cname] = cmt
 
+        routines: list[dict[str, Any]] = []
+        try:
+            cur.execute(
+                """
+                SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_COMMENT
+                FROM INFORMATION_SCHEMA.ROUTINES
+                WHERE ROUTINE_SCHEMA = DATABASE()
+                ORDER BY ROUTINE_TYPE, ROUTINE_NAME
+                """
+            )
+            for rname, rtype, rcmt in cur.fetchall():
+                routines.append(
+                    {
+                        "name": rname,
+                        "type": str(rtype or "PROCEDURE").upper(),
+                        "status": "VALID",
+                        "has_body": False,
+                        "comment": (rcmt or "").strip(),
+                    }
+                )
+            cur.execute(
+                """
+                SELECT TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE
+                FROM INFORMATION_SCHEMA.TRIGGERS
+                WHERE TRIGGER_SCHEMA = DATABASE()
+                ORDER BY TRIGGER_NAME
+                """
+            )
+            for tname, ev, tbl in cur.fetchall():
+                routines.append(
+                    {
+                        "name": tname,
+                        "type": "TRIGGER",
+                        "status": "VALID",
+                        "has_body": False,
+                        "comment": f"{ev} ON {tbl}",
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
         cur.close()
         return {
             "tables": tables,
@@ -1384,6 +1485,7 @@ def _get_schema_mysql(session: Session) -> dict[str, Any]:
             "comments": comments,
             "col_types": col_types,
             "col_keys": col_keys,
+            "routines": routines,
         }
 
 
@@ -1641,9 +1743,10 @@ def _get_table_detail_oracle(session: Session, owner: str, tbl: str) -> dict[str
                 """
                 SELECT OWNER, OBJECT_NAME, OBJECT_TYPE, STATUS
                 FROM ALL_OBJECTS
-                WHERE OWNER = :o AND OBJECT_TYPE IN ('TABLE', 'VIEW')
+                WHERE OWNER = :o AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
                   AND (OBJECT_NAME = :exact OR OBJECT_NAME = :upper)
-                ORDER BY CASE WHEN OBJECT_NAME = :exact THEN 0 ELSE 1 END
+                ORDER BY CASE WHEN OBJECT_NAME = :exact THEN 0 ELSE 1 END,
+                         CASE WHEN OBJECT_TYPE = 'MATERIALIZED VIEW' THEN 0 ELSE 1 END
                 """,
                 {"o": target_owner, "exact": tbl, "upper": tbl.upper()},
             )
@@ -1652,9 +1755,10 @@ def _get_table_detail_oracle(session: Session, owner: str, tbl: str) -> dict[str
                 """
                 SELECT USER, OBJECT_NAME, OBJECT_TYPE, STATUS
                 FROM USER_OBJECTS
-                WHERE OBJECT_TYPE IN ('TABLE', 'VIEW')
+                WHERE OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
                   AND (OBJECT_NAME = :exact OR OBJECT_NAME = :upper)
-                ORDER BY CASE WHEN OBJECT_NAME = :exact THEN 0 ELSE 1 END
+                ORDER BY CASE WHEN OBJECT_NAME = :exact THEN 0 ELSE 1 END,
+                         CASE WHEN OBJECT_TYPE = 'MATERIALIZED VIEW' THEN 0 ELSE 1 END
                 """,
                 {"exact": tbl, "upper": tbl.upper()},
             )
@@ -1664,7 +1768,9 @@ def _get_table_detail_oracle(session: Session, owner: str, tbl: str) -> dict[str
             label = f"{target_owner}.{tbl}" if use_all else tbl
             raise ToolError(f"找不到表或视图：{label}", status=404, code="not_found")
 
-        exact_owner, exact_name, obj_type, obj_status = orow
+        exact_owner, exact_name, raw_obj_type, obj_status = orow
+        ddl_obj_type = "MATERIALIZED_VIEW" if raw_obj_type == "MATERIALIZED VIEW" else raw_obj_type
+        obj_type = "MVIEW" if raw_obj_type == "MATERIALIZED VIEW" else raw_obj_type
         comment = ""
         meta: list[dict[str, str]] = []
 
@@ -1883,12 +1989,12 @@ def _get_table_detail_oracle(session: Session, owner: str, tbl: str) -> dict[str
             if use_all:
                 cur.execute(
                     "SELECT DBMS_METADATA.GET_DDL(:tp, :t, :o) FROM DUAL",
-                    {"tp": obj_type, "t": exact_name, "o": exact_owner},
+                    {"tp": ddl_obj_type, "t": exact_name, "o": exact_owner},
                 )
             else:
                 cur.execute(
                     "SELECT DBMS_METADATA.GET_DDL(:tp, :t) FROM DUAL",
-                    {"tp": obj_type, "t": exact_name},
+                    {"tp": ddl_obj_type, "t": exact_name},
                 )
             drow = cur.fetchone()
             if drow and drow[0] is not None:
@@ -1911,6 +2017,344 @@ def _get_table_detail_oracle(session: Session, owner: str, tbl: str) -> dict[str
         }
 
 
+@app.get("/api/object-source")
+def get_object_source(name: str, obj_type: str = "", oid: str = "", session_id: str = ""):
+    """Read-only source code, parameters, and compilation status/errors for procedures/functions/packages/triggers."""
+    session = require_session(session_id)
+    owner, obj_name = _split_table_ref(name)
+    if not obj_name:
+        raise ToolError("请指定对象名称")
+    try:
+        if session.db_type == "mysql":
+            return _get_object_source_mysql(session, owner, obj_name, obj_type)
+        if session.db_type == "postgres":
+            return pg_backend.get_object_source_postgres(session, owner, obj_name, obj_type, oid, ToolError)
+        return _get_object_source_oracle(session, owner, obj_name, obj_type)
+    except ToolError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise db_error(exc, session.db_type) from exc
+
+
+def _get_object_source_oracle(session: Session, owner: str, obj_name: str, obj_type: str) -> dict[str, Any]:
+    cur_user = session.conn.user.strip().upper()
+    target_owner = owner.upper() if owner else cur_user
+    use_all = bool(owner) and target_owner != cur_user
+    want_type = (obj_type or "").strip().upper()
+    allowed_types = ("PROCEDURE", "FUNCTION", "PACKAGE", "PACKAGE BODY", "TRIGGER")
+    if want_type and want_type not in allowed_types:
+        want_type = ""
+
+    with pooled_connection(session) as db:
+        cur = db.cursor()
+        if use_all:
+            sql_obj = """
+                SELECT OWNER, OBJECT_NAME, OBJECT_TYPE, STATUS, CREATED, LAST_DDL_TIME
+                FROM ALL_OBJECTS
+                WHERE OWNER = :o
+                  AND (OBJECT_NAME = :exact OR OBJECT_NAME = :upper)
+                  AND OBJECT_TYPE IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER')
+            """
+            params: dict[str, Any] = {"o": target_owner, "exact": obj_name, "upper": obj_name.upper()}
+        else:
+            sql_obj = """
+                SELECT USER, OBJECT_NAME, OBJECT_TYPE, STATUS, CREATED, LAST_DDL_TIME
+                FROM USER_OBJECTS
+                WHERE (OBJECT_NAME = :exact OR OBJECT_NAME = :upper)
+                  AND OBJECT_TYPE IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER')
+            """
+            params = {"exact": obj_name, "upper": obj_name.upper()}
+        if want_type:
+            sql_obj += " AND OBJECT_TYPE = :tp"
+            params["tp"] = want_type
+        sql_obj += " ORDER BY CASE WHEN OBJECT_NAME = :exact THEN 0 ELSE 1 END, OBJECT_TYPE"
+        cur.execute(sql_obj, params)
+        orow = cur.fetchone()
+        if not orow:
+            cur.close()
+            raise ToolError(f"找不到对象：{obj_name}", status=404, code="not_found")
+
+        exact_owner, exact_name, exact_type, status, created, last_ddl = orow
+
+        def fetch_source(t: str) -> str:
+            if use_all:
+                cur.execute(
+                    "SELECT TEXT FROM ALL_SOURCE WHERE OWNER = :o AND NAME = :n AND TYPE = :t ORDER BY LINE",
+                    {"o": exact_owner, "n": exact_name, "t": t},
+                )
+            else:
+                cur.execute(
+                    "SELECT TEXT FROM USER_SOURCE WHERE NAME = :n AND TYPE = :t ORDER BY LINE",
+                    {"n": exact_name, "t": t},
+                )
+            lines = [str(r[0] or "") for r in cur.fetchall()]
+            return "".join(lines).rstrip()
+
+        source = fetch_source(exact_type)
+        body_source = ""
+        body_status = ""
+        if exact_type == "PACKAGE":
+            if use_all:
+                cur.execute(
+                    "SELECT STATUS FROM ALL_OBJECTS WHERE OWNER = :o AND OBJECT_NAME = :n AND OBJECT_TYPE = 'PACKAGE BODY'",
+                    {"o": exact_owner, "n": exact_name},
+                )
+            else:
+                cur.execute(
+                    "SELECT STATUS FROM USER_OBJECTS WHERE OBJECT_NAME = :n AND OBJECT_TYPE = 'PACKAGE BODY'",
+                    {"n": exact_name},
+                )
+            brow = cur.fetchone()
+            if brow:
+                body_status = str(brow[0] or "")
+                body_source = fetch_source("PACKAGE BODY")
+
+        errors: list[dict[str, Any]] = []
+        try:
+            err_types = ("PACKAGE", "PACKAGE BODY") if exact_type == "PACKAGE" else (exact_type,)
+            if use_all:
+                cur.execute(
+                    """
+                    SELECT TYPE, LINE, POSITION, TEXT, ATTRIBUTE
+                    FROM ALL_ERRORS
+                    WHERE OWNER = :o AND NAME = :n AND TYPE IN (:t1, :t2)
+                    ORDER BY TYPE, SEQUENCE
+                    """,
+                    {"o": exact_owner, "n": exact_name, "t1": err_types[0], "t2": err_types[-1]},
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT TYPE, LINE, POSITION, TEXT, ATTRIBUTE
+                    FROM USER_ERRORS
+                    WHERE NAME = :n AND TYPE IN (:t1, :t2)
+                    ORDER BY TYPE, SEQUENCE
+                    """,
+                    {"n": exact_name, "t1": err_types[0], "t2": err_types[-1]},
+                )
+            for etype, eline, epos, etext, eattr in cur.fetchall():
+                errors.append(
+                    {
+                        "scope": "BODY" if etype == "PACKAGE BODY" else "SPEC",
+                        "line": int(eline or 0),
+                        "position": int(epos or 0),
+                        "text": str(etext or "").strip(),
+                        "attribute": str(eattr or "ERROR"),
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+        arguments: list[dict[str, Any]] = []
+        if exact_type in ("PROCEDURE", "FUNCTION"):
+            try:
+                if use_all:
+                    cur.execute(
+                        """
+                        SELECT POSITION, ARGUMENT_NAME, IN_OUT, DATA_TYPE, DEFAULTED
+                        FROM ALL_ARGUMENTS
+                        WHERE OWNER = :o AND OBJECT_NAME = :n AND PACKAGE_NAME IS NULL AND DATA_LEVEL = 0
+                        ORDER BY POSITION
+                        """,
+                        {"o": exact_owner, "n": exact_name},
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT POSITION, ARGUMENT_NAME, IN_OUT, DATA_TYPE, DEFAULTED
+                        FROM USER_ARGUMENTS
+                        WHERE OBJECT_NAME = :n AND PACKAGE_NAME IS NULL AND DATA_LEVEL = 0
+                        ORDER BY POSITION
+                        """,
+                        {"n": exact_name},
+                    )
+                for pos, aname, inout, dtype, defaulted in cur.fetchall():
+                    if aname is None and pos == 0 and dtype:
+                        arguments.append(
+                            {
+                                "pos": 0,
+                                "name": "(返回值)",
+                                "in_out": "RETURN",
+                                "type": str(dtype),
+                                "defaulted": False,
+                            }
+                        )
+                    elif aname:
+                        arguments.append(
+                            {
+                                "pos": int(pos or 0),
+                                "name": str(aname),
+                                "in_out": str(inout or "IN"),
+                                "type": str(dtype or ""),
+                                "defaulted": str(defaulted or "").upper() == "Y",
+                            }
+                        )
+            except Exception:  # noqa: BLE001
+                pass
+
+        cur.close()
+        overall_status = status
+        if exact_type == "PACKAGE" and body_status and body_status != "VALID":
+            overall_status = body_status
+        meta = [{"label": "状态", "value": str(overall_status or "VALID")}]
+        if created:
+            meta.append({"label": "创建时间", "value": _fmt_dt(created)})
+        if last_ddl:
+            meta.append({"label": "最后修改", "value": _fmt_dt(last_ddl)})
+        meta.append({"label": "源码行数", "value": str(len(source.splitlines()))})
+        if body_source:
+            meta.append({"label": "包体行数", "value": str(len(body_source.splitlines()))})
+
+        return {
+            "db_type": "oracle",
+            "schema": exact_owner,
+            "name": exact_name,
+            "type": exact_type,
+            "status": str(overall_status or "VALID"),
+            "meta": meta,
+            "source": source,
+            "body_source": body_source,
+            "body_status": body_status,
+            "arguments": arguments,
+            "errors": errors,
+            "comment": "",
+        }
+
+
+def _get_object_source_mysql(session: Session, owner: str, obj_name: str, obj_type: str) -> dict[str, Any]:
+    schema_name = owner or session.conn.database.strip()
+    if not schema_name:
+        raise ToolError("当前连接未指定数据库，请用 库名.对象名 查看源码")
+    want_type = (obj_type or "").strip().upper()
+
+    with pooled_mysql_connection(session) as (db, _):
+        cur = db.cursor()
+        if want_type == "TRIGGER":
+            cur.execute(
+                """
+                SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE,
+                       ACTION_TIMING, DEFINER, CREATED
+                FROM INFORMATION_SCHEMA.TRIGGERS
+                WHERE LOWER(TRIGGER_SCHEMA) = LOWER(%s) AND LOWER(TRIGGER_NAME) = LOWER(%s)
+                LIMIT 1
+                """,
+                (schema_name, obj_name),
+            )
+            row = cur.fetchone()
+            if not row:
+                cur.close()
+                raise ToolError(f"找不到触发器：{schema_name}.{obj_name}", status=404, code="not_found")
+            exact_schema, exact_name, ev, tbl, timing, definer, created = row
+            source = ""
+            try:
+                fq = f"{_quote_mysql_ident(exact_schema)}.{_quote_mysql_ident(exact_name)}"
+                cur.execute(f"SHOW CREATE TRIGGER {fq}")
+                srow = cur.fetchone()
+                if srow and len(srow) >= 3 and srow[2]:
+                    source = str(srow[2])
+            except Exception as exc:  # noqa: BLE001
+                source = f"-- 无法获取触发器定义：{str(exc).splitlines()[0]}"
+            cur.close()
+            meta = [
+                {"label": "触发时机", "value": f"{timing} {ev}"},
+                {"label": "所属表", "value": str(tbl)},
+            ]
+            if definer:
+                meta.append({"label": "定义者", "value": str(definer)})
+            if created:
+                meta.append({"label": "创建时间", "value": _fmt_dt(created)})
+            return {
+                "db_type": "mysql",
+                "schema": exact_schema,
+                "name": exact_name,
+                "type": "TRIGGER",
+                "status": "VALID",
+                "meta": meta,
+                "source": source,
+                "body_source": "",
+                "body_status": "",
+                "arguments": [],
+                "errors": [],
+                "comment": f"{timing} {ev} ON {tbl}",
+            }
+
+        sql_r = """
+            SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER,
+                   DEFINER, SECURITY_TYPE, CREATED, LAST_ALTERED, ROUTINE_COMMENT
+            FROM INFORMATION_SCHEMA.ROUTINES
+            WHERE LOWER(ROUTINE_SCHEMA) = LOWER(%s) AND LOWER(ROUTINE_NAME) = LOWER(%s)
+        """
+        args_r: list[Any] = [schema_name, obj_name]
+        if want_type in ("PROCEDURE", "FUNCTION"):
+            sql_r += " AND ROUTINE_TYPE = %s"
+            args_r.append(want_type)
+        sql_r += " LIMIT 1"
+        cur.execute(sql_r, tuple(args_r))
+        rrow = cur.fetchone()
+        if not rrow:
+            cur.close()
+            raise ToolError(f"找不到存储过程或函数：{schema_name}.{obj_name}", status=404, code="not_found")
+        exact_schema, exact_name, rtype, dtd, definer, sec_type, created, altered, cmt = rrow
+        exact_type = str(rtype or "PROCEDURE").upper()
+
+        source = ""
+        try:
+            fq = f"{_quote_mysql_ident(exact_schema)}.{_quote_mysql_ident(exact_name)}"
+            cur.execute(f"SHOW CREATE {exact_type} {fq}")
+            srow = cur.fetchone()
+            if srow and len(srow) >= 3 and srow[2]:
+                source = str(srow[2])
+        except Exception as exc:  # noqa: BLE001
+            source = f"-- 无法获取源码（可能缺少 SHOW_ROUTINE / SELECT 权限）：{str(exc).splitlines()[0]}"
+
+        arguments: list[dict[str, Any]] = []
+        try:
+            cur.execute(
+                """
+                SELECT ORDINAL_POSITION, PARAMETER_NAME, PARAMETER_MODE, DTD_IDENTIFIER
+                FROM INFORMATION_SCHEMA.PARAMETERS
+                WHERE SPECIFIC_SCHEMA = %s AND SPECIFIC_NAME = %s AND ROUTINE_TYPE = %s
+                ORDER BY ORDINAL_POSITION
+                """,
+                (exact_schema, exact_name, exact_type),
+            )
+            for pos, pname, pmode, pdtd in cur.fetchall():
+                if pos == 0 and pname is None:
+                    arguments.append({"pos": 0, "name": "(返回值)", "in_out": "RETURN", "type": str(pdtd or ""), "defaulted": False})
+                else:
+                    arguments.append({"pos": int(pos or 0), "name": str(pname or ""), "in_out": str(pmode or "IN"), "type": str(pdtd or ""), "defaulted": False})
+        except Exception:  # noqa: BLE001
+            pass
+
+        cur.close()
+        meta = []
+        if dtd:
+            meta.append({"label": "返回类型", "value": str(dtd)})
+        if definer:
+            meta.append({"label": "定义者", "value": str(definer)})
+        if sec_type:
+            meta.append({"label": "安全模式", "value": str(sec_type)})
+        if created:
+            meta.append({"label": "创建时间", "value": _fmt_dt(created)})
+        if altered:
+            meta.append({"label": "最后修改", "value": _fmt_dt(altered)})
+        meta.append({"label": "源码行数", "value": str(len(source.splitlines()))})
+        return {
+            "db_type": "mysql",
+            "schema": exact_schema,
+            "name": exact_name,
+            "type": exact_type,
+            "status": "VALID",
+            "meta": meta,
+            "source": source,
+            "body_source": "",
+            "body_status": "",
+            "arguments": arguments,
+            "errors": [],
+            "comment": (cmt or "").strip(),
+        }
+
+
 @app.post("/api/execute")
 def execute_sql(query: SqlQuery):
     session = require_session(query.session_id)
@@ -1919,16 +2363,32 @@ def execute_sql(query: SqlQuery):
         raise ToolError("SQL 不能为空")
 
     keyword = first_keyword(sql, session.db_type)
-    if keyword in _BLOCKED:
-        raise ToolError(f"不允许执行 {keyword} 操作（本工具禁止 DDL）")
+    if session.conn.read_only and keyword not in _READ_ONLY_KEYWORDS:
+        raise ToolError(
+            f"当前连接「{session.name}」已开启只读模式，禁止执行 {keyword or '写'} 操作。",
+            status=403,
+            code="read_only",
+        )
     if session.db_type == "mysql" and keyword == "USE":
         raise ToolError(
             "不支持执行 USE 切换数据库（连接池有多个连接会导致状态不一致）。"
             "请在左侧修改「数据库」后重新连接，或在 SQL 中直接写 库名.表名。"
         )
+    if keyword in _DDL_KEYWORDS and not query.confirmed:
+        if keyword in _HIGH_RISK_DDL:
+            raise ToolError(
+                f"⚠ 高危 DDL 操作：即将在「{session.name}」上执行 {keyword}，操作不可撤销且立即提交！确定要执行吗？",
+                status=409,
+                code="confirm_required",
+            )
+        raise ToolError(
+            f"即将在「{session.name}」上执行 {keyword}（DDL 操作，会立即提交）。确定要执行吗？",
+            status=409,
+            code="confirm_required",
+        )
     if missing_where(sql, keyword, session.db_type) and not query.confirmed:
         raise ToolError(
-            f"这条 {keyword} 没有 WHERE 条件，会作用于整张表，并且立即提交。确定要执行吗？",
+            f"这条 {keyword} 没有 WHERE 条件，会作用于「{session.name}」的整张表并立即提交。确定要执行吗？",
             status=409,
             code="confirm_required",
         )
@@ -1940,10 +2400,10 @@ def execute_sql(query: SqlQuery):
             session, query, sql, keyword, _RUNNING, _RUNNING_LOCK,
             _skip_rows, grid_cell, is_numeric, _elapsed_ms, ToolError, db_error,
         )
-    return _execute_oracle(session, query, sql)
+    return _execute_oracle(session, query, sql, keyword)
 
 
-def _execute_oracle(session: Session, query: SqlQuery, sql: str) -> dict[str, Any]:
+def _execute_oracle(session: Session, query: SqlQuery, sql: str, keyword: str = "") -> dict[str, Any]:
     page = query.page
     page_size = query.page_size
     started = time.perf_counter()
@@ -1962,6 +2422,17 @@ def _execute_oracle(session: Session, query: SqlQuery, sql: str) -> dict[str, An
                     affected = cur.rowcount
                     db.commit()
                     cur.close()
+                    if keyword in _SCHEMA_CHANGE_KEYWORDS:
+                        msg = "备注更新成功（已提交）" if keyword == "COMMENT" else f"DDL（{keyword}）执行成功（已提交）"
+                        return {
+                            "kind": "ddl",
+                            "columns": [],
+                            "rows": [],
+                            "affected": 0,
+                            "schema_changed": True,
+                            "elapsed_ms": _elapsed_ms(started),
+                            "message": msg,
+                        }
                     return {
                         "kind": "dml",
                         "columns": [],
@@ -2063,6 +2534,17 @@ def _execute_mysql(session: Session, query: SqlQuery, sql: str, keyword: str) ->
                     db.commit()
                     cur.close()
                     cur = None
+                    if keyword in _SCHEMA_CHANGE_KEYWORDS:
+                        msg = "备注更新成功（已提交）" if keyword == "COMMENT" else f"DDL（{keyword}）执行成功（已提交）"
+                        return {
+                            "kind": "ddl",
+                            "columns": [],
+                            "rows": [],
+                            "affected": 0,
+                            "schema_changed": True,
+                            "elapsed_ms": _elapsed_ms(started),
+                            "message": msg,
+                        }
                     return {
                         "kind": "dml",
                         "columns": [],

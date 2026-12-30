@@ -132,6 +132,37 @@ body { font-family:var(--font); background:var(--bg); color:var(--text); font-si
 }
 .obj-tag.table { background:#eff6ff; color:#2563eb; border:1px solid #bfdbfe; }
 .obj-tag.view { background:#f5f3ff; color:#7c3aed; border:1px solid #ddd6fe; }
+.obj-tag.mview { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; }
+.obj-tag.proc { background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; }
+.obj-tag.func { background:#fff7ed; color:#c2410c; border:1px solid #fed7aa; }
+.obj-tag.pkg { background:#fefce8; color:#a16207; border:1px solid #fde68a; }
+.obj-tag.trig { background:#fdf2f8; color:#be185d; border:1px solid #fbcfe8; }
+.check-row {
+  display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text2); cursor:pointer; user-select:none; margin-top:2px;
+}
+.check-row input { width:auto !important; margin:0; accent-color:var(--accent); cursor:pointer; }
+.badge.ro { background:#fef3c7; color:#92400e; border:1px solid #fcd34d; }
+.badge.invalid { background:#fee2e2; color:#b91c1c; }
+.badge.valid { background:#dcfce7; color:#15803d; }
+.src-errors {
+  margin-bottom:8px; padding:8px 10px; border-radius:6px; background:var(--red-soft); border:1px solid #fecaca;
+  font-size:12px; color:#991b1b; max-height:110px; overflow:auto; flex-shrink:0;
+}
+.src-errors .err-head { font-weight:600; margin-bottom:4px; }
+.src-errors .err-item { font-family:var(--mono); font-size:11.5px; line-height:1.5; }
+.src-code-wrap {
+  font-family:var(--mono); font-size:12.5px; line-height:20px; background:#fafbfc; min-height:100%;
+  padding:8px 0;
+}
+.src-line { display:flex; padding:0 12px 0 0; }
+.src-line:hover { background:#f1f5f9; }
+.src-line.err-line { background:#fef2f2; }
+.src-ln {
+  width:46px; flex-shrink:0; text-align:right; padding-right:10px; color:#94a3b8;
+  user-select:none; border-right:1px solid #e2e8f0; margin-right:10px;
+}
+.src-line.err-line .src-ln { color:#dc2626; font-weight:700; border-right-color:#fca5a5; }
+.src-txt { white-space:pre; flex:1; min-width:0; }
 .table-item .ops { display:flex; gap:1px; visibility:hidden; flex-shrink:0; }
 .table-item:hover .ops { visibility:visible; }
 .table-item .op {
@@ -540,6 +571,7 @@ body.resizing { cursor:row-resize; user-select:none; }
     <div class="status">
       <span class="status-dot" id="status-dot"></span>
       <span class="db-tag" id="status-db-tag" hidden></span>
+      <span class="badge ro" id="status-ro-badge" hidden>只读</span>
       <span id="status-text">未连接</span>
       <span class="status-addr" id="status-addr"></span>
       <button class="btn btn-ghost btn-xs" id="btn-disconnect" onclick="doDisconnect()" hidden>断开</button>
@@ -609,6 +641,9 @@ body.resizing { cursor:row-resize; user-select:none; }
               </div>
               <div class="field-warn" id="pwd-warn" hidden>⚠ 密码前后包含空格（粘贴时容易多带空格）</div>
             </div>
+            <label class="check-row" title="开启后只允许 SELECT / SHOW / DESC / EXPLAIN，拦截所有写操作与 DDL">
+              <input type="checkbox" id="read-only"> 只读模式（禁止写操作和 DDL）
+            </label>
             <div class="sidebar-actions">
               <button class="btn btn-outline btn-sm" id="btn-test" onclick="testConnection()">测试</button>
               <button class="btn btn-primary btn-sm" id="btn-connect" onclick="doConnect()">连接（回车）</button>
@@ -620,14 +655,15 @@ body.resizing { cursor:row-resize; user-select:none; }
       <div class="sidebar-pane" id="sidebar-pane-tables" hidden>
         <div class="table-browser-head">
           <div class="table-search-row">
-            <input id="table-search" placeholder="搜索表名或表备注…" autocomplete="off">
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-schema" onclick="refreshSchema()" title="刷新表列表">↻</button>
+            <input id="table-search" placeholder="搜索表、视图、过程或备注…" autocomplete="off">
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-schema" onclick="refreshSchema()" title="刷新对象列表">↻</button>
           </div>
           <div class="table-filter-row">
             <div class="filter-pills" id="table-type-pills">
               <button type="button" class="filter-pill active" data-filter="ALL" onclick="setTableTypeFilter('ALL')">全部</button>
               <button type="button" class="filter-pill" data-filter="TABLE" onclick="setTableTypeFilter('TABLE')">表</button>
               <button type="button" class="filter-pill" data-filter="VIEW" onclick="setTableTypeFilter('VIEW')">视图</button>
+              <button type="button" class="filter-pill" data-filter="ROUTINE" onclick="setTableTypeFilter('ROUTINE')">程序</button>
             </div>
             <span class="table-filter-meta" id="table-filter-meta"></span>
           </div>
@@ -714,6 +750,11 @@ body.resizing { cursor:row-resize; user-select:none; }
             <button class="btn btn-ghost btn-sm" onclick="copyCurrentTableName()">复制表名</button>
             <button class="btn btn-ghost btn-sm" onclick="reloadCurrentTableDetail()" title="刷新表结构">↻</button>
           </div>
+          <div class="toolbar" id="source-tools" hidden>
+            <button class="btn btn-outline btn-sm" onclick="copyCurrentSourceCode()">复制源码</button>
+            <button class="btn btn-ghost btn-sm" onclick="copyCurrentObjectName()">复制名称</button>
+            <button class="btn btn-ghost btn-sm" onclick="reloadCurrentObjectSource()" title="刷新源码">↻</button>
+          </div>
         </div>
 
         <div class="bottom-pane" id="result-pane">
@@ -736,6 +777,7 @@ body.resizing { cursor:row-resize; user-select:none; }
 
         <div class="bottom-pane" id="struct-pane" hidden>
           <div class="struct-summary" id="struct-summary" hidden></div>
+          <div class="src-errors" id="src-errors" hidden></div>
           <div class="struct-subbar" id="struct-subbar" hidden>
             <div class="sub-tabs" id="struct-subtabs">
               <button type="button" class="sub-tab active" data-sub="columns" onclick="setStructSubTab('columns')">字段</button>
@@ -788,8 +830,12 @@ let tableTypeFilter = 'ALL'; // 'ALL' | 'TABLE' | 'VIEW'
 let bottomTab = 'result';    // 'result' | 'struct'
 let structSubTab = 'columns';// 'columns' | 'indexes' | 'ddl'
 let selectedTableName = '';
+let selectedObjectKey = '';  // e.g. 'TABLE:orders' or 'PROCEDURE:ATEST'
 let currentTableDetail = null;
+let currentObjectSource = null;
+let sourceSubTab = 'spec';   // 'spec' | 'body' | 'args'
 let tableDetailCache = {};   // tableName -> detail payload (cleared on session change / refresh)
+let objectSourceCache = {};  // key -> source payload
 let sqlTabs = [];            // [{ id, title, sql, cursorStart, cursorEnd, scrollTop }]
 let activeSqlTabId = '';
 let execHistory = [];        // [{ id, ts, db_type, connName, sql, status, summary, elapsed_ms }]
@@ -1315,6 +1361,7 @@ function getConnInfo() {
     database: formDbType === 'oracle' ? '' : (dbVal || (formDbType === 'postgres' ? 'postgres' : '')),
     user: $('user').value.trim(),
     password: $('password').value,
+    read_only: $('read-only').checked,
   };
 }
 
@@ -1329,6 +1376,7 @@ function fillForm(h) {
   $('password').value = '';
   $('password').type = 'password';
   $('btn-toggle-pwd').textContent = '👁';
+  $('read-only').checked = Boolean(h && h.read_only);
   checkPwdWhitespace();
   refreshPasswordHint();
 }
@@ -1363,6 +1411,7 @@ function setSession(s) {
     tag.textContent = dbTypeLabel(session.db_type);
     tag.className = 'db-tag ' + session.db_type;
     tag.hidden = false;
+    $('status-ro-badge').hidden = !session.read_only;
     $('status-text').textContent = session.name;
     $('status-addr').textContent = addrOf(session);
     $('btn-disconnect').hidden = false;
@@ -1371,6 +1420,7 @@ function setSession(s) {
   } else {
     dot.className = 'status-dot';
     tag.hidden = true;
+    $('status-ro-badge').hidden = true;
     $('status-text').textContent = '未连接';
     $('status-addr').textContent = '';
     $('btn-disconnect').hidden = true;
@@ -1381,9 +1431,13 @@ function setSession(s) {
     schema = null;
     schemaLoading = false;
     tableDetailCache = {};
+    objectSourceCache = {};
     selectedTableName = '';
+    selectedObjectKey = '';
     currentTableDetail = null;
+    currentObjectSource = null;
     structSubTab = 'columns';
+    sourceSubTab = 'spec';
     $('tab-struct').hidden = true;
     $('schema-count').hidden = true;
     setBottomTab('result');
@@ -1561,7 +1615,7 @@ async function loadSchema() {
     const data = await api('/api/schema?session_id=' + encodeURIComponent(sid));
     if (session && session.session_id === sid) {
       schema = indexSchema(data);
-      const cnt = (schema.tables || []).length;
+      const cnt = (schema.tables || []).length + (schema.routines || []).length;
       $('schema-count').textContent = String(cnt);
       $('schema-count').hidden = false;
     }
@@ -1579,8 +1633,9 @@ async function loadSchema() {
 async function refreshSchema() {
   if (!session) { toast('请先连接数据库'); return; }
   tableDetailCache = {};
+  objectSourceCache = {};
   await loadSchema();
-  toast('表列表已刷新');
+  toast('对象列表已刷新');
 }
 
 // ── Multi-Tab SQL Editor & Execution History ───────────
@@ -1929,6 +1984,21 @@ function setTableTypeFilter(f) {
   renderTableList();
 }
 
+function objTagInfo(type) {
+  const t = String(type || 'TABLE').toUpperCase();
+  if (t === 'VIEW') return { cls: 'view', short: '视', label: '视图' };
+  if (t === 'MVIEW') return { cls: 'mview', short: '物', label: '物化视图' };
+  if (t === 'PROCEDURE') return { cls: 'proc', short: '过', label: '存储过程' };
+  if (t === 'FUNCTION') return { cls: 'func', short: '函', label: '函数' };
+  if (t === 'PACKAGE' || t === 'PACKAGE BODY') return { cls: 'pkg', short: '包', label: '程序包' };
+  if (t === 'TRIGGER') return { cls: 'trig', short: '触', label: '触发器' };
+  return { cls: 'table', short: '表', label: '表' };
+}
+
+function isRoutineType(type) {
+  return ['PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER'].includes(String(type || '').toUpperCase());
+}
+
 function renderTableList() {
   const list = $('table-list');
   const meta = $('table-filter-meta');
@@ -1939,52 +2009,67 @@ function renderTableList() {
   }
   if (schemaLoading && !schema) {
     meta.textContent = '加载中…';
-    list.innerHTML = '<div class="history-hint" style="padding:12px 6px"><span class="spinner"></span>正在读取表和视图…</div>';
+    list.innerHTML = '<div class="history-hint" style="padding:12px 6px"><span class="spinner"></span>正在读取表、视图与程序对象…</div>';
     return;
   }
-  const tables = (schema && schema.tables) || [];
-  if (!tables.length) {
+  const tables = ((schema && schema.tables) || []).map(t => ({ ...t, _isRoutine: false }));
+  const routines = ((schema && schema.routines) || []).map(r => ({ ...r, _isRoutine: true }));
+  const allObjs = [...tables, ...routines];
+  if (!allObjs.length) {
     meta.textContent = '0 项';
     const hint = isMysqlSession() && !session.database
       ? '当前 MySQL 连接未指定数据库。请在左侧指定数据库，或在 SQL 编辑器写 库名.表名 后按 F4 查看表结构。'
-      : '当前库下没有可见的表或视图。';
+      : '当前库下没有可见的表、视图或程序对象。';
     list.innerHTML = `<div class="history-hint" style="padding:12px 6px">${hint}</div>`;
     return;
   }
 
   const q = ($('table-search').value || '').trim().toLowerCase();
-  const filtered = tables.filter(t => {
-    if (tableTypeFilter !== 'ALL' && t.type !== tableTypeFilter) return false;
+  const filtered = allObjs.filter(o => {
+    if (tableTypeFilter === 'TABLE' && (o._isRoutine || o.type !== 'TABLE')) return false;
+    if (tableTypeFilter === 'VIEW' && (o._isRoutine || (o.type !== 'VIEW' && o.type !== 'MVIEW'))) return false;
+    if (tableTypeFilter === 'ROUTINE' && !o._isRoutine) return false;
     if (!q) return true;
-    return t.name.toLowerCase().includes(q) || (t.comment || '').toLowerCase().includes(q);
+    return o.name.toLowerCase().includes(q)
+      || (o.comment || '').toLowerCase().includes(q)
+      || objTagInfo(o.type).label.includes(q);
   });
-  meta.textContent = q || tableTypeFilter !== 'ALL' ? `${filtered.length}/${tables.length}` : `共 ${tables.length}`;
+  meta.textContent = q || tableTypeFilter !== 'ALL' ? `${filtered.length}/${allObjs.length}` : `共 ${allObjs.length}`;
 
   if (!filtered.length) {
-    list.innerHTML = '<div class="history-hint" style="padding:12px 6px">没有匹配的表或视图。</div>';
+    list.innerHTML = '<div class="history-hint" style="padding:12px 6px">没有匹配的对象。</div>';
     return;
   }
 
   const MAX_RENDER = 300;
   const shown = filtered.slice(0, MAX_RENDER);
-  const selUpper = (selectedTableName || '').toUpperCase();
-  let html = shown.map(t => {
-    const active = selUpper && t.name.toUpperCase() === selUpper;
-    const isView = t.type === 'VIEW';
-    const title = t.comment ? `${t.name}\n${t.comment}` : t.name;
-    return `<div class="table-item${active ? ' active' : ''}" data-tname="${esc(t.name)}" title="${esc(title)}">
+  let html = shown.map(o => {
+    const okey = `${o.type}:${o.name.toUpperCase()}${o.oid ? ':' + o.oid : ''}`;
+    const active = selectedObjectKey && selectedObjectKey === okey;
+    const tag = objTagInfo(o.type);
+    const invalid = o.status && o.status !== 'VALID';
+    const title = [
+      `${tag.label} ${o.name}`,
+      o.has_body ? '含包体 (PACKAGE BODY)' : '',
+      invalid ? `状态: ${o.status}` : '',
+      o.comment || '',
+    ].filter(Boolean).join('\n');
+    const opsHtml = o._isRoutine
+      ? `<span class="op" data-insert="${esc(o.name)}" title="插入名称到编辑器">＋</span>
+         <span class="op" data-copy="${esc(o.name)}" title="复制名称">⎘</span>`
+      : `<span class="op" data-preview="${esc(o.name)}" title="预览前 100 行">▶</span>
+         <span class="op" data-insert="${esc(o.name)}" title="插入表名到编辑器">＋</span>
+         <span class="op" data-copy="${esc(o.name)}" title="复制表名">⎘</span>`;
+    return `<div class="table-item${active ? ' active' : ''}" data-tname="${esc(o.name)}" data-otype="${esc(o.type)}" data-oid="${esc(o.oid || '')}" data-routine="${o._isRoutine ? '1' : '0'}" title="${esc(title)}">
       <div class="tinfo">
         <div class="tline">
-          <span class="obj-tag ${isView ? 'view' : 'table'}">${isView ? '视' : '表'}</span>
-          <span class="tname">${esc(t.name)}</span>
+          <span class="obj-tag ${tag.cls}">${tag.short}</span>
+          <span class="tname">${esc(o.name)}</span>
+          ${invalid ? '<span class="badge invalid">无效</span>' : ''}
         </div>
-        ${t.comment ? `<div class="tcmt">${esc(t.comment)}</div>` : ''}
+        ${o.comment ? `<div class="tcmt">${esc(o.comment)}</div>` : ''}
       </div>
-      <span class="ops">
-        <span class="op" data-preview="${esc(t.name)}" title="预览前 100 行">▶</span>
-        <span class="op" data-insert="${esc(t.name)}" title="插入表名到编辑器">＋</span>
-        <span class="op" data-copy="${esc(t.name)}" title="复制表名">⎘</span>
-      </span>
+      <span class="ops">${opsHtml}</span>
     </div>`;
   }).join('');
   if (filtered.length > MAX_RENDER) {
@@ -2016,7 +2101,12 @@ $('table-list').addEventListener('click', async (e) => {
     return;
   }
   const item = e.target.closest('.table-item');
-  if (item) openTableDetail(item.dataset.tname);
+  if (!item) return;
+  if (item.dataset.routine === '1') {
+    openObjectSource(item.dataset.tname, item.dataset.otype, item.dataset.oid || '');
+  } else {
+    openTableDetail(item.dataset.tname);
+  }
 });
 
 function setBottomTab(tab) {
@@ -2028,20 +2118,29 @@ function setBottomTab(tab) {
   $('result-msg').hidden = bottomTab !== 'result';
   $('result-tools').hidden = bottomTab !== 'result' || !lastResult;
   $('struct-tools').hidden = bottomTab !== 'struct' || !currentTableDetail;
+  $('source-tools').hidden = bottomTab !== 'struct' || !currentObjectSource;
   if (bottomTab === 'struct') hideColCommentPop(0);
 }
 
 function closeStructTab(e) {
   if (e) e.stopPropagation();
   selectedTableName = '';
+  selectedObjectKey = '';
   currentTableDetail = null;
+  currentObjectSource = null;
   structSubTab = 'columns';
+  sourceSubTab = 'spec';
   $('tab-struct').hidden = true;
   setBottomTab('result');
   renderTableList();
 }
 
 function setStructSubTab(sub) {
+  if (currentObjectSource) {
+    sourceSubTab = sub;
+    renderObjectSource();
+    return;
+  }
   structSubTab = sub;
   document.querySelectorAll('#struct-subtabs .sub-tab').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.sub === sub);
@@ -2078,6 +2177,8 @@ async function openTableDetail(tableName, { force = false, focusColumn = '' } = 
     toast('请先连接数据库');
     return;
   }
+  currentObjectSource = null;
+  $('src-errors').hidden = true;
   selectedTableName = name;
   $('tab-struct-label').textContent = '表结构 · ' + name;
   $('tab-struct').hidden = false;
@@ -2087,17 +2188,20 @@ async function openTableDetail(tableName, { force = false, focusColumn = '' } = 
   const cacheKey = `${session.session_id}:${name.toUpperCase()}`;
   if (!force && tableDetailCache[cacheKey]) {
     currentTableDetail = tableDetailCache[cacheKey];
+    selectedObjectKey = `${currentTableDetail.type}:${currentTableDetail.name.toUpperCase()}`;
     if (focusColumn) {
       structSubTab = 'columns';
       $('col-filter').value = '';
     }
     renderTableDetail();
+    renderTableList();
     if (focusColumn) focusStructColumn(focusColumn);
     return;
   }
 
   currentTableDetail = null;
   $('struct-tools').hidden = true;
+  $('source-tools').hidden = true;
   $('struct-summary').hidden = true;
   $('struct-subbar').hidden = true;
   $('struct-body').className = 'result-body plain';
@@ -2109,6 +2213,7 @@ async function openTableDetail(tableName, { force = false, focusColumn = '' } = 
     if (!session || session.session_id !== sid) return;
     tableDetailCache[cacheKey] = data;
     selectedTableName = data.name;
+    selectedObjectKey = `${data.type}:${data.name.toUpperCase()}`;
     $('tab-struct-label').textContent = '表结构 · ' + data.name;
     currentTableDetail = data;
     $('col-filter').value = '';
@@ -2136,14 +2241,16 @@ function renderTableDetail() {
   const d = currentTableDetail;
   if (!d) return;
   $('struct-tools').hidden = bottomTab !== 'struct';
+  $('source-tools').hidden = true;
+  $('src-errors').hidden = true;
 
-  const isView = d.type === 'VIEW';
+  const tag = objTagInfo(d.type);
   const summaryEl = $('struct-summary');
   summaryEl.hidden = false;
   const metaHtml = (d.meta || []).map(m => `<span class="struct-meta-item">${esc(m.label)}<b>${esc(m.value)}</b></span>`).join('');
   summaryEl.innerHTML = `
     <div class="struct-summary-top">
-      <span class="obj-tag ${isView ? 'view' : 'table'}">${isView ? '视' : '表'}</span>
+      <span class="obj-tag ${tag.cls}">${tag.short}</span>
       <span class="struct-tname">${esc(d.name)}</span>
       ${d.schema ? `<span class="struct-schema">(${esc(d.schema)})</span>` : ''}
       ${d.comment ? `<span class="struct-tcmt">— ${esc(d.comment)}</span>` : '<span class="struct-tcmt muted">（无表备注）</span>'}
@@ -2152,11 +2259,202 @@ function renderTableDetail() {
   `;
 
   $('struct-subbar').hidden = false;
-  const colsBtn = document.querySelector('#struct-subtabs [data-sub="columns"]');
-  const idxBtn = document.querySelector('#struct-subtabs [data-sub="indexes"]');
-  colsBtn.textContent = `字段 (${(d.columns || []).length})`;
-  idxBtn.textContent = `索引 (${(d.indexes || []).length})`;
+  $('struct-subtabs').innerHTML = `
+    <button type="button" class="sub-tab${structSubTab === 'columns' ? ' active' : ''}" data-sub="columns" onclick="setStructSubTab('columns')">字段 (${(d.columns || []).length})</button>
+    <button type="button" class="sub-tab${structSubTab === 'indexes' ? ' active' : ''}" data-sub="indexes" onclick="setStructSubTab('indexes')">索引 (${(d.indexes || []).length})</button>
+    <button type="button" class="sub-tab${structSubTab === 'ddl' ? ' active' : ''}" data-sub="ddl" onclick="setStructSubTab('ddl')">建表 DDL</button>
+  `;
   setStructSubTab(structSubTab);
+}
+
+// ── Routine / Object Source Code Viewer ────────────────
+
+function renderSourceCodeHtml(code, errorLineSet) {
+  if (!code) return '<div class="state center">（源码为空或当前账号无权查看源码）</div>';
+  const normalized = String(code).replace(/\r\n?/g, '\n');
+  const toks = tokenizeSqlSemantic(normalized);
+  const clsMap = {
+    kw: 'tok-kw', table: 'tok-table', schema: 'tok-schema', alias: 'tok-alias',
+    col: 'tok-col', fn: 'tok-fn', str: 'tok-str', num: 'tok-num', cmt: 'tok-cmt',
+    op: 'tok-op', punct: 'tok-punct',
+  };
+  const lineHtmls = [''];
+  for (const t of toks) {
+    const cls = clsMap[t.kind];
+    const parts = t.text.split('\n');
+    for (let p = 0; p < parts.length; p++) {
+      if (p > 0) lineHtmls.push('');
+      const chunk = parts[p];
+      if (!chunk) continue;
+      lineHtmls[lineHtmls.length - 1] += cls ? `<span class="${cls}">${esc(chunk)}</span>` : esc(chunk);
+    }
+  }
+  let html = '<div class="src-code-wrap">';
+  for (let i = 0; i < lineHtmls.length; i++) {
+    const ln = i + 1;
+    const isErr = errorLineSet && errorLineSet.has(ln);
+    html += `<div class="src-line${isErr ? ' err-line' : ''}"><span class="src-ln">${ln}</span><span class="src-txt">${lineHtmls[i] || ' '}</span></div>`;
+  }
+  html += '</div>';
+  return html;
+}
+
+async function openObjectSource(name, objType, oid = '', { force = false } = {}) {
+  const n = String(name || '').trim();
+  if (!n) return;
+  if (!session && !(await ensureSession())) {
+    toast('请先连接数据库');
+    return;
+  }
+  currentTableDetail = null;
+  selectedTableName = '';
+  selectedObjectKey = `${objType}:${n.toUpperCase()}${oid ? ':' + oid : ''}`;
+  const tag = objTagInfo(objType);
+  $('tab-struct-label').textContent = `${tag.label} · ${n}`;
+  $('tab-struct').hidden = false;
+  setBottomTab('struct');
+  renderTableList();
+
+  const cacheKey = `${session.session_id}:${selectedObjectKey}`;
+  if (!force && objectSourceCache[cacheKey]) {
+    currentObjectSource = objectSourceCache[cacheKey];
+    sourceSubTab = 'spec';
+    renderObjectSource();
+    return;
+  }
+
+  currentObjectSource = null;
+  $('struct-tools').hidden = true;
+  $('source-tools').hidden = true;
+  $('struct-summary').hidden = true;
+  $('src-errors').hidden = true;
+  $('struct-subbar').hidden = true;
+  $('struct-body').className = 'result-body plain';
+  $('struct-body').innerHTML = `<div class="state"><span class="spinner"></span>正在读取 ${esc(tag.label)}「${esc(n)}」的源码…</div>`;
+
+  const sid = session.session_id;
+  try {
+    const qs = new URLSearchParams({ name: n, obj_type: objType || '', oid: oid || '', session_id: sid });
+    const data = await api('/api/object-source?' + qs.toString());
+    if (!session || session.session_id !== sid) return;
+    objectSourceCache[cacheKey] = data;
+    currentObjectSource = data;
+    sourceSubTab = 'spec';
+    renderObjectSource();
+  } catch (e) {
+    if (e.code === 'session_changed') {
+      setSession(e.data.session);
+      loadSchema();
+    }
+    $('struct-body').className = 'result-body plain';
+    $('struct-body').innerHTML = `<div class="state-box error"><div class="title">读取对象源码失败：${esc(e.message)}</div>${e.data && e.data.raw ? `<div class="raw">${esc(e.data.raw)}</div>` : ''}</div>`;
+  }
+}
+
+function reloadCurrentObjectSource() {
+  if (!currentObjectSource) return;
+  const oid = selectedObjectKey.split(':')[2] || '';
+  openObjectSource(currentObjectSource.name, currentObjectSource.type, oid, { force: true });
+}
+
+function renderObjectSource() {
+  const d = currentObjectSource;
+  if (!d) return;
+  $('struct-tools').hidden = true;
+  $('source-tools').hidden = bottomTab !== 'struct';
+
+  const tag = objTagInfo(d.type);
+  const invalid = d.status && d.status !== 'VALID';
+  const summaryEl = $('struct-summary');
+  summaryEl.hidden = false;
+  const metaHtml = (d.meta || []).map(m => `<span class="struct-meta-item">${esc(m.label)}<b>${esc(m.value)}</b></span>`).join('');
+  summaryEl.innerHTML = `
+    <div class="struct-summary-top">
+      <span class="obj-tag ${tag.cls}">${tag.short}</span>
+      <span class="struct-tname">${esc(d.name)}</span>
+      ${d.schema ? `<span class="struct-schema">(${esc(d.schema)})</span>` : ''}
+      <span class="badge ${invalid ? 'invalid' : 'valid'}">${esc(d.status || 'VALID')}</span>
+      ${d.comment ? `<span class="struct-tcmt">— ${esc(d.comment)}</span>` : ''}
+    </div>
+    ${metaHtml ? `<div class="struct-meta">${metaHtml}</div>` : ''}
+  `;
+
+  // Compilation errors box (Oracle USER_ERRORS)
+  const errEl = $('src-errors');
+  const errs = d.errors || [];
+  if (errs.length) {
+    errEl.hidden = false;
+    errEl.innerHTML = `<div class="err-head">⚠ 编译错误 / 警告（${errs.length} 条）</div>` +
+      errs.map(er => `<div class="err-item">[${er.scope === 'BODY' ? '包体' : '源码'} 第 ${er.line} 行 第 ${er.position} 列] ${esc(er.text)}</div>`).join('');
+  } else {
+    errEl.hidden = true;
+  }
+
+  // Sub-tabs
+  const hasBody = Boolean(d.body_source);
+  const hasArgs = Boolean(d.arguments && d.arguments.length);
+  if (sourceSubTab === 'body' && !hasBody) sourceSubTab = 'spec';
+  if (sourceSubTab === 'args' && !hasArgs) sourceSubTab = 'spec';
+
+  $('struct-subbar').hidden = false;
+  $('col-filter').hidden = true;
+  $('btn-copy-cols').hidden = true;
+  $('btn-copy-ddl').hidden = true;
+
+  const specLabel = d.type === 'PACKAGE' ? '包头 (SPEC)' : '源码';
+  let tabsHtml = `<button type="button" class="sub-tab${sourceSubTab === 'spec' ? ' active' : ''}" data-sub="spec" onclick="setStructSubTab('spec')">${specLabel}</button>`;
+  if (hasBody) {
+    tabsHtml += `<button type="button" class="sub-tab${sourceSubTab === 'body' ? ' active' : ''}" data-sub="body" onclick="setStructSubTab('body')">包体 (BODY)</button>`;
+  }
+  if (hasArgs) {
+    tabsHtml += `<button type="button" class="sub-tab${sourceSubTab === 'args' ? ' active' : ''}" data-sub="args" onclick="setStructSubTab('args')">参数 (${d.arguments.length})</button>`;
+  }
+  $('struct-subtabs').innerHTML = tabsHtml;
+
+  const body = $('struct-body');
+  if (sourceSubTab === 'args') {
+    let html = `<table class="struct-table"><thead><tr>
+      <th style="width:44px;text-align:right">#</th>
+      <th>参数名</th>
+      <th>方向</th>
+      <th>类型</th>
+      <th>有默认值</th>
+    </tr></thead><tbody>`;
+    for (const a of d.arguments) {
+      const dirCls = a.in_out === 'RETURN' ? 'uk' : (a.in_out.includes('OUT') ? 'pk' : 'idx');
+      html += `<tr>
+        <td class="muted" style="text-align:right">${a.pos}</td>
+        <td class="mono" style="font-weight:600">${esc(a.name)}</td>
+        <td><span class="key-badge ${dirCls}">${esc(a.in_out)}</span></td>
+        <td class="mono">${esc(a.type)}</td>
+        <td class="muted">${a.defaulted ? 'YES' : 'NO'}</td>
+      </tr>`;
+    }
+    html += '</tbody></table>';
+    body.className = 'result-body';
+    body.innerHTML = html;
+    return;
+  }
+
+  const scope = sourceSubTab === 'body' ? 'BODY' : 'SPEC';
+  const code = sourceSubTab === 'body' ? d.body_source : d.source;
+  const errLines = new Set(errs.filter(er => er.scope === scope).map(er => er.line));
+  body.className = 'result-body';
+  body.innerHTML = renderSourceCodeHtml(code, errLines);
+}
+
+async function copyCurrentSourceCode() {
+  const d = currentObjectSource;
+  if (!d) return;
+  const code = (sourceSubTab === 'body' && d.body_source) ? d.body_source : d.source;
+  if (code && await copyText(code)) {
+    toast(`已复制 ${d.name} ${sourceSubTab === 'body' ? '包体' : '源码'}`);
+  }
+}
+
+async function copyCurrentObjectName() {
+  if (!currentObjectSource) return;
+  if (await copyText(currentObjectSource.name)) toast(`已复制：${currentObjectSource.name}`);
 }
 
 function renderTableDetailBody() {
@@ -2418,7 +2716,7 @@ function renderHistory(history, pending) {
     const isPending = pending && sameTarget(h, pending);
     return `<div class="history-item${active ? ' active' : ''}${isPending ? ' pending' : ''}" data-idx="${i}" title="点击连接 ${esc(addrOf(h))}">
       <div class="info">
-        <span class="name"><span class="db-tag ${dbType}">${dbTypeLabel(dbType)}</span><span class="name-text">${esc(h.name)}</span>${active ? '<span class="badge current">当前</span>' : ''}${h.has_password ? '' : '<span class="badge nopwd">未存密码</span>'}</span>
+        <span class="name"><span class="db-tag ${dbType}">${dbTypeLabel(dbType)}</span><span class="name-text">${esc(h.name)}</span>${active ? '<span class="badge current">当前</span>' : ''}${h.read_only ? '<span class="badge ro">只读</span>' : ''}${h.has_password ? '' : '<span class="badge nopwd">未存密码</span>'}</span>
         <span class="addr">${esc(addrOf(h))}</span>
       </div>
       <span class="ops">
@@ -2604,12 +2902,19 @@ async function executeSql(page = 1, opts = {}) {
   stopRunning();
   lastSql = sql;
   if (page === 1) {
-    const summary = data.kind === 'dml'
-      ? `影响 ${data.affected} 行`
-      : (data.total !== null && data.total !== undefined ? `共 ${data.total} 行` : `返回 ${data.row_count} 行`);
+    const summary = data.kind === 'ddl'
+      ? 'DDL 成功'
+      : (data.kind === 'dml'
+        ? `影响 ${data.affected} 行`
+        : (data.total !== null && data.total !== undefined ? `共 ${data.total} 行` : `返回 ${data.row_count} 行`));
     recordExecHistory({ sql, status: 'ok', summary, elapsed_ms: data.elapsed_ms || 0 });
   }
   renderResult(data, sql);
+  if (data.schema_changed) {
+    tableDetailCache = {};
+    objectSourceCache = {};
+    loadSchema();
+  }
 }
 
 function showResultState(kind, title, raw, sql) {
@@ -2637,13 +2942,13 @@ function renderResult(data, sql) {
   hideColCommentPop(0);
   const elapsed = fmtElapsed(data.elapsed_ms || 0);
 
-  if (data.kind === 'dml') {
+  if (data.kind === 'dml' || data.kind === 'ddl') {
     lastResult = null;
     $('result-tools').hidden = true;
     $('pagination-bar').hidden = true;
     resultMsg.textContent = '耗时 ' + elapsed;
     resultWrap.className = 'result-body plain';
-    resultWrap.innerHTML = `<div class="state-box ok"><div class="title">✓ ${esc(data.message)}</div>
+    resultWrap.innerHTML = `<div class="state-box ok"><div class="title">✓ ${esc(data.message)}${data.schema_changed ? '（已自动刷新表结构列表）' : ''}</div>
       <div class="sql">${esc(sql.length > 600 ? sql.slice(0, 600) + '…' : sql)}</div></div>`;
     return;
   }
@@ -2923,10 +3228,15 @@ const CORE_SQL_KEYWORDS = new Set([
 const SOFT_SQL_KEYWORDS = new Set([
   'DATE', 'TIME', 'TIMESTAMP', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND',
   'INT', 'INTEGER', 'BIGINT', 'SMALLINT', 'TINYINT', 'DECIMAL', 'NUMERIC', 'NUMBER', 'FLOAT', 'DOUBLE',
-  'CHAR', 'VARCHAR', 'VARCHAR2', 'NVARCHAR', 'NVARCHAR2', 'TEXT', 'CLOB', 'BLOB', 'BINARY', 'JSON',
+  'CHAR', 'VARCHAR', 'VARCHAR2', 'NVARCHAR', 'NVARCHAR2', 'TEXT', 'CLOB', 'BLOB', 'BINARY', 'JSON', 'JSONB', 'BOOLEAN',
   'INDEX', 'PRIMARY', 'FOREIGN', 'KEY', 'UNIQUE', 'DEFAULT', 'CHECK', 'CONSTRAINT', 'REFERENCES',
   'COMMENT', 'STATUS', 'TYPE', 'VALUE', 'NAME', 'LEVEL', 'USER', 'DATA', 'RESULT', 'COUNT',
-  'AUTO_INCREMENT', 'UNSIGNED', 'COLLATE', 'ENGINE', 'CHARSET', 'PROCEDURE', 'FUNCTION', 'TRIGGER',
+  'AUTO_INCREMENT', 'UNSIGNED', 'COLLATE', 'ENGINE', 'CHARSET',
+  'PROCEDURE', 'FUNCTION', 'TRIGGER', 'PACKAGE', 'BODY', 'MATERIALIZED', 'REPLACE',
+  'DECLARE', 'BEGIN', 'EXCEPTION', 'CURSOR', 'LOOP', 'WHILE', 'ELSIF', 'RETURN', 'RETURNS',
+  'PRAGMA', 'RAISE', 'OTHERS', 'OUT', 'INOUT', 'BULK', 'COLLECT', 'FORALL', 'EXIT', 'CONTINUE',
+  'OPEN', 'CLOSE', 'RECORD', 'SUBTYPE', 'LANGUAGE', 'BEFORE', 'AFTER', 'INSTEAD', 'EACH', 'ROW',
+  'ENABLE', 'DISABLE', 'CASCADE', 'CONSTRAINTS', 'ADD', 'MODIFY', 'COLUMN', 'IMMEDIATE', 'EXECUTE',
 ]);
 
 const SQL_FUNCTION_NAMES = new Set([

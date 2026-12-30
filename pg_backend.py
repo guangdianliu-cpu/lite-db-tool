@@ -340,13 +340,195 @@ def get_schema_postgres(session: Any) -> dict[str, Any]:
             except Exception:  # noqa: BLE001
                 pass
 
+            routines: list[dict[str, Any]] = []
+            try:
+                cur.execute(
+                    """
+                    SELECT p.oid,
+                           p.proname,
+                           CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS obj_type,
+                           pg_catalog.pg_get_function_identity_arguments(p.oid) AS args,
+                           COALESCE(pg_catalog.obj_description(p.oid, 'pg_proc'), '') AS cmt
+                    FROM pg_catalog.pg_proc p
+                    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = ANY(pg_catalog.current_schemas(false))
+                      AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                      AND p.prokind IN ('f', 'p')
+                    ORDER BY obj_type, p.proname, p.oid
+                    """
+                )
+                for oid, pname, otype, args, cmt in cur.fetchall():
+                    sig = f"({args})" if args else "()"
+                    routines.append(
+                        {
+                            "name": pname,
+                            "type": otype,
+                            "oid": str(oid),
+                            "status": "VALID",
+                            "has_body": False,
+                            "comment": (cmt or "").strip() or sig,
+                        }
+                    )
+                cur.execute(
+                    """
+                    SELECT t.oid, t.tgname, c.relname
+                    FROM pg_catalog.pg_trigger t
+                    JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE NOT t.tgisinternal
+                      AND n.nspname = ANY(pg_catalog.current_schemas(false))
+                      AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                    ORDER BY t.tgname
+                    """
+                )
+                for oid, tgname, relname in cur.fetchall():
+                    routines.append(
+                        {
+                            "name": tgname,
+                            "type": "TRIGGER",
+                            "oid": str(oid),
+                            "status": "VALID",
+                            "has_body": False,
+                            "comment": f"ON {relname}",
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
         return {
             "tables": tables,
             "columns": columns,
             "comments": comments,
             "col_types": col_types,
             "col_keys": col_keys,
+            "routines": routines,
         }
+
+
+def get_object_source_postgres(
+    session: Any,
+    owner: str,
+    name: str,
+    obj_type: str,
+    oid_str: str,
+    error_cls: type[Exception],
+) -> dict[str, Any]:
+    otype = (obj_type or "").strip().upper()
+    with pooled_pg_connection(session) as (db, _):
+        with db.cursor() as cur:
+            if otype == "TRIGGER":
+                if oid_str and oid_str.isdigit():
+                    cur.execute(
+                        """
+                        SELECT t.oid, n.nspname, t.tgname, c.relname, t.tgenabled,
+                               pg_catalog.pg_get_triggerdef(t.oid, true)
+                        FROM pg_catalog.pg_trigger t
+                        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        WHERE t.oid = %s AND NOT t.tgisinternal
+                        """,
+                        (int(oid_str),),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT t.oid, n.nspname, t.tgname, c.relname, t.tgenabled,
+                               pg_catalog.pg_get_triggerdef(t.oid, true)
+                        FROM pg_catalog.pg_trigger t
+                        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        WHERE NOT t.tgisinternal
+                          AND n.nspname = ANY(pg_catalog.current_schemas(false))
+                          AND LOWER(t.tgname) = LOWER(%s)
+                        LIMIT 1
+                        """,
+                        (name,),
+                    )
+                row = cur.fetchone()
+                if not row:
+                    raise error_cls(f"找不到触发器：{name}", status=404, code="not_found")
+                _oid, exact_schema, exact_name, relname, enabled, tdef = row
+                status = "DISABLED" if enabled == "D" else "VALID"
+                src = str(tdef or "").strip()
+                return {
+                    "db_type": "postgres",
+                    "schema": exact_schema,
+                    "name": exact_name,
+                    "type": "TRIGGER",
+                    "status": status,
+                    "meta": [
+                        {"label": "所属表", "value": relname},
+                        {"label": "状态", "value": status},
+                        {"label": "源码行数", "value": str(len(src.splitlines()))},
+                    ],
+                    "source": src,
+                    "body_source": "",
+                    "body_status": "",
+                    "arguments": [],
+                    "errors": [],
+                    "comment": f"ON {relname}",
+                }
+
+            # FUNCTION / PROCEDURE
+            if oid_str and oid_str.isdigit():
+                cur.execute(
+                    """
+                    SELECT p.oid, n.nspname, p.proname, p.prokind, l.lanname,
+                           pg_catalog.pg_get_function_result(p.oid),
+                           pg_catalog.pg_get_function_arguments(p.oid),
+                           pg_catalog.pg_get_functiondef(p.oid),
+                           COALESCE(pg_catalog.obj_description(p.oid, 'pg_proc'), '')
+                    FROM pg_catalog.pg_proc p
+                    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                    JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+                    WHERE p.oid = %s
+                    """,
+                    (int(oid_str),),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT p.oid, n.nspname, p.proname, p.prokind, l.lanname,
+                           pg_catalog.pg_get_function_result(p.oid),
+                           pg_catalog.pg_get_function_arguments(p.oid),
+                           pg_catalog.pg_get_functiondef(p.oid),
+                           COALESCE(pg_catalog.obj_description(p.oid, 'pg_proc'), '')
+                    FROM pg_catalog.pg_proc p
+                    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                    JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+                    WHERE LOWER(p.proname) = LOWER(%s)
+                      AND (%s = '' OR LOWER(n.nspname) = LOWER(%s))
+                      AND n.nspname = ANY(pg_catalog.current_schemas(false))
+                    LIMIT 1
+                    """,
+                    (name, owner, owner),
+                )
+            row = cur.fetchone()
+            if not row:
+                raise error_cls(f"找不到函数或存储过程：{name}", status=404, code="not_found")
+            _oid, exact_schema, exact_name, prokind, lanname, ret_type, args_str, fdef, cmt = row
+            kind = "PROCEDURE" if prokind == "p" else "FUNCTION"
+            src = str(fdef or "").strip()
+            meta = [{"label": "语言", "value": str(lanname)}]
+            if ret_type:
+                meta.append({"label": "返回类型", "value": str(ret_type)})
+            if args_str:
+                meta.append({"label": "参数签名", "value": str(args_str)})
+            meta.append({"label": "源码行数", "value": str(len(src.splitlines()))})
+            return {
+                "db_type": "postgres",
+                "schema": exact_schema,
+                "name": exact_name,
+                "type": kind,
+                "status": "VALID",
+                "meta": meta,
+                "source": src,
+                "body_source": "",
+                "body_status": "",
+                "arguments": [],
+                "errors": [],
+                "comment": (cmt or "").strip(),
+            }
 
 
 def get_table_detail_postgres(
@@ -650,6 +832,17 @@ def execute_postgres(
                         affected = cur.rowcount
                         db.commit()
                         cur.close()
+                        if keyword in {"CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "RENAME", "COMMENT"}:
+                            msg = "备注更新成功（已提交）" if keyword == "COMMENT" else f"DDL（{keyword}）执行成功（已提交）"
+                            return {
+                                "kind": "ddl",
+                                "columns": [],
+                                "rows": [],
+                                "affected": 0,
+                                "schema_changed": True,
+                                "elapsed_ms": elapsed_ms(started),
+                                "message": msg,
+                            }
                         return {
                             "kind": "dml",
                             "columns": [],

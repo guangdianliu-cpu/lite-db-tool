@@ -44,14 +44,15 @@
 - **上下文感知智能补全**：在 `SELECT` / `WHERE` / `ON` / `ORDER BY` / `GROUP BY` 位置优先补全当前语句涉及表的字段，输入 `别名.` 自动提示字段，候选列表同步展示数据类型与中文备注。
 - **本地 SQL 执行历史**：左侧「历史」页签自动记录最近 100 条 SQL 执行（含库类型、连接名、耗时、行数/报错状态），仅保存在本机浏览器 `localStorage`，支持按关键词搜索、一键新标签打开 / 追加 / 复制。
 
-### 2. 表结构浏览器（Oracle / MySQL / PostgreSQL 通用）
-- 左侧「表结构」面板支持按**表名或表备注**实时检索、按 `全部 / 表 / 视图` 过滤。
-- 点击任意表在底部并列打开「表结构」页签（不覆盖「查询结果」），完整展示：
+### 2. 表结构与对象源码浏览器（Oracle / MySQL / PostgreSQL 通用）
+- 左侧「表结构」面板支持按**名称或备注**实时检索、按 `全部 / 表 / 视图 / 程序` 过滤（支持表、视图、物化视图、存储过程、函数、程序包、触发器）。
+- 点击表/视图在底部并列打开「表结构」页签（不覆盖「查询结果」），完整展示：
   - **表基本信息**：表备注、估算行数、存储引擎 / 表空间、数据与索引大小、排序规则、创建/更新/统计时间。
   - **字段列表**：完整数据类型、主键/唯一/索引标记（`PK` / `UK` / `IDX`）、可空、默认值、额外属性及完整备注，支持按名称/备注过滤与一键复制字段清单（TSV）。
   - **索引列表**：主键 / 唯一 / 普通 / 全文 / 位图索引，按顺序展示索引字段（含前缀长度、`DESC` 与表达式索引）、基数/状态。
   - **建表 DDL**：MySQL 自动获取 `SHOW CREATE TABLE`、Oracle 自动获取 `DBMS_METADATA.GET_DDL`、PostgreSQL 自动组装完整建表语句 + `COMMENT` + 索引 DDL，一键复制。
   - **快捷操作**：一键「▶ 前 100 行」预览、一键「生成 SELECT」展开字段写入编辑器。
+- 点击**存储过程 / 函数 / 程序包 / 触发器**可只读查看带行号和语法高亮的完整源码、参数列表（`IN`/`OUT`/`RETURN`）、Oracle `PACKAGE` 包头/包体切换，以及 `INVALID` 对象的 `USER_ERRORS` 编译报错行高亮。
 
 ### 3. 连接管理与大表安全保护
 - **粘贴 JDBC URL 自动解析**：在主机框粘贴 `jdbc:mysql://...`、`jdbc:postgresql://...` 或 `jdbc:oracle:thin:@...` 自动切换数据库类型并填好主机、端口与库名/SID。
@@ -60,7 +61,8 @@
   - MySQL 采用 `sql_select_limit` + `SSCursor` 流式分页，`SELECT COUNT(*)` 增加 3 秒超时自动中断（避免 MySQL 5.6 派生表物化卡死），显式超大 `LIMIT` 未读完流直接 `KILL QUERY` 释放不撑爆内存。
   - PostgreSQL 采用命名服务端游标（`ServerCursor`）按需拉取，`SELECT COUNT(*)` 在 Savepoint 内配 `SET LOCAL statement_timeout = 3000` 保护。
 - **执行安全防护**：
-  - 禁止 DDL（`DROP` / `ALTER` / `CREATE` / `TRUNCATE` / `GRANT` / `REVOKE` / `RENAME`）与 MySQL `USE` 切库（避免污染连接池）。
+  - 支持执行 DDL（`CREATE` / `ALTER` / `DROP` / `TRUNCATE` / `RENAME` / `GRANT` / `REVOKE` / `COMMENT`），执行前强制弹出带当前连接名的二次确认（`DROP` / `TRUNCATE` 等高危操作特别警示），执行成功后自动刷新表结构列表与缓存；禁止 MySQL `USE` 切库（避免污染连接池）。
+  - 支持按连接勾选**「只读模式」**：开启后拦截所有写操作与 DDL，保护线上/重要库防误改。
   - 不带 `WHERE` 的 `UPDATE` / `DELETE` 执行前强制二次确认（防注释绕过）。
   - 支持执行中一键取消（Oracle `cancel()` / MySQL `KILL QUERY` / PostgreSQL `cancel()`）。
   - 常见 ORA / MySQL / PostgreSQL 错误码自带中文排查提示，同时保留原始报错文本。
