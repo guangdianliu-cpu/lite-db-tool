@@ -217,6 +217,8 @@ def main(argv: list[str] | None = None, app_module: ModuleType | None = None) ->
         log.warning("Oracle Instant Client 加载失败（Oracle 11g 等老库将连不上）：%s", app_module.CLIENT_ERROR)
     if getattr(app_module, "MYSQL_ERROR", ""):
         log.warning("PyMySQL 驱动未加载（MySQL 连接不可用）：%s", app_module.MYSQL_ERROR)
+    if getattr(app_module, "PG_ERROR", ""):
+        log.warning("psycopg 驱动未加载（PostgreSQL 连接不可用）：%s", app_module.PG_ERROR)
 
     log.info(
         "正在启动 %s（v%s，Python %s，PID %s，%s）", url, app_module.APP_VERSION,

@@ -1,4 +1,4 @@
-"""DB Tool — local Oracle (SID) & MySQL SQL client.
+"""DB Tool — local Oracle (SID), MySQL & PostgreSQL SQL client.
 
 Start it with run.py (or `python app.py`): see run.py for launcher options.
 """
@@ -39,8 +39,12 @@ except Exception as exc:  # noqa: BLE001 — Oracle still works without PyMySQL
     MYSQL_FIELD_TYPE = None  # type: ignore[assignment]
     MYSQL_ERROR = str(exc)
 
+import pg_backend
+
+PG_ERROR = pg_backend.PG_ERROR
+
 APP_ID = "oracledb-tool"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HISTORY_FILE = os.path.join(BASE_DIR, "connections.json")
@@ -75,7 +79,7 @@ except Exception as exc:  # noqa: BLE001 — reported by run.py and /api/status
 oracledb.defaults.fetch_decimals = True
 oracledb.defaults.fetch_lobs = False
 
-app = FastAPI(title="DB Tool (Oracle / MySQL)")
+app = FastAPI(title="DB Tool (Oracle / MySQL / PostgreSQL)")
 # Only answer to local host names: a DNS-rebinding page cannot read saved connections.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
@@ -229,8 +233,12 @@ _MYSQL_ERROR_HINTS = {
 
 
 def db_error(exc: Exception, db_type: str = "oracle") -> ToolError:
-    """Chinese hint for common Oracle / MySQL errors; the original text stays available."""
+    """Chinese hint for common Oracle / MySQL / PostgreSQL errors; original text stays available."""
     raw = str(exc).strip() or exc.__class__.__name__
+    if db_type == "postgres" or pg_backend.is_pg_error(exc):
+        msg, code, raw_msg, db_code = pg_backend.parse_pg_error(exc)
+        return ToolError(msg, code=code, raw=raw_msg, ora=db_code)
+
     is_mysql = db_type == "mysql" or (pymysql is not None and isinstance(exc, pymysql.MySQLError))
     if is_mysql:
         errno = exc.args[0] if getattr(exc, "args", None) and isinstance(exc.args[0], int) else None
@@ -255,8 +263,17 @@ def db_error(exc: Exception, db_type: str = "oracle") -> ToolError:
 # ── Models ──────────────────────────────────────────────
 
 
+def _normalize_db_type(v: Any) -> str:
+    s = str(v or "oracle").strip().lower()
+    if s in ("postgresql", "pg", "postgres"):
+        return "postgres"
+    if s in ("mysql", "mariadb"):
+        return "mysql"
+    return "oracle"
+
+
 class ConnInfo(BaseModel):
-    db_type: Literal["oracle", "mysql"] = "oracle"
+    db_type: Literal["oracle", "mysql", "postgres"] = "oracle"
     name: str = ""
     host: str = ""
     port: int | None = Field(default=None, ge=1, le=65535)
@@ -269,8 +286,7 @@ class ConnInfo(BaseModel):
     @field_validator("db_type", mode="before")
     @classmethod
     def _norm_db_type(cls, v: Any) -> str:
-        s = str(v or "oracle").strip().lower()
-        return s or "oracle"
+        return _normalize_db_type(v)
 
     @field_validator("port", mode="before")
     @classmethod
@@ -304,11 +320,15 @@ _HISTORY_LOCK = threading.Lock()
 
 
 def _default_port(db_type: str) -> int:
-    return 3306 if db_type == "mysql" else 1521
+    if db_type == "mysql":
+        return 3306
+    if db_type == "postgres":
+        return 5432
+    return 1521
 
 
 def _default_name(target: dict[str, Any]) -> str:
-    if target["db_type"] == "mysql":
+    if target["db_type"] in ("mysql", "postgres"):
         if target["database"]:
             return f"{target['user']}@{target['host']}/{target['database']}"
         return f"{target['user']}@{target['host']}:{target['port']}"
@@ -316,10 +336,8 @@ def _default_name(target: dict[str, Any]) -> str:
 
 
 def _normalize_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
-    """Accept current and legacy history shapes (Oracle SID + MySQL database)."""
-    db_type = str(raw.get("db_type") or "oracle").strip().lower()
-    if db_type not in ("oracle", "mysql"):
-        db_type = "oracle"
+    """Accept current and legacy history shapes (Oracle SID + MySQL/PostgreSQL database)."""
+    db_type = _normalize_db_type(raw.get("db_type"))
     host = str(raw.get("host") or "").strip()
     user = str(raw.get("user") or "").strip()
     if not host or not user:
@@ -329,12 +347,14 @@ def _normalize_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         port = _default_port(db_type)
 
-    if db_type == "mysql":
+    if db_type in ("mysql", "postgres"):
         database = str(raw.get("database") or raw.get("sid") or "").strip()
-        target = {"db_type": "mysql", "host": host, "port": port, "database": database, "sid": "", "user": user}
+        if db_type == "postgres" and not database:
+            database = "postgres"
+        target = {"db_type": db_type, "host": host, "port": port, "database": database, "sid": "", "user": user}
         name = str(raw.get("name") or "").strip() or _default_name(target)
         return {
-            "db_type": "mysql",
+            "db_type": db_type,
             "name": name,
             "host": host,
             "port": port,
@@ -388,9 +408,7 @@ def write_history(history: list[dict[str, Any]]) -> None:
 
 def _target(conn: ConnInfo | dict[str, Any]) -> dict[str, Any]:
     get = conn.get if isinstance(conn, dict) else lambda k: getattr(conn, k)
-    db_type = str(get("db_type") or "oracle").strip().lower()
-    if db_type not in ("oracle", "mysql"):
-        db_type = "oracle"
+    db_type = _normalize_db_type(get("db_type"))
     default_port = _default_port(db_type)
     try:
         port = int(get("port") or default_port)
@@ -398,9 +416,11 @@ def _target(conn: ConnInfo | dict[str, Any]) -> dict[str, Any]:
         port = default_port
     host = str(get("host") or "").strip()
     user = str(get("user") or "").strip()
-    if db_type == "mysql":
+    if db_type in ("mysql", "postgres"):
         database = str(get("database") or get("sid") or "").strip()
-        return {"db_type": "mysql", "host": host, "port": port, "database": database, "sid": "", "user": user}
+        if db_type == "postgres" and not database:
+            database = "postgres"
+        return {"db_type": db_type, "host": host, "port": port, "database": database, "sid": "", "user": user}
     sid = str(get("sid") or get("database") or "").strip()
     return {"db_type": "oracle", "host": host, "port": port, "sid": sid, "database": "", "user": user}
 
@@ -409,7 +429,7 @@ def _same_target(a: dict[str, Any], b: dict[str, Any]) -> bool:
     ta, tb = _target(a), _target(b)
     if ta["db_type"] != tb["db_type"] or ta["host"] != tb["host"] or ta["port"] != tb["port"]:
         return False
-    if ta["db_type"] == "mysql":
+    if ta["db_type"] in ("mysql", "postgres"):
         return ta["database"] == tb["database"] and ta["user"] == tb["user"]
     return ta["sid"].upper() == tb["sid"].upper() and ta["user"].upper() == tb["user"].upper()
 
@@ -427,9 +447,9 @@ def save_history(conn: ConnInfo) -> None:
         history = load_history()
         target = _target(conn)
         custom_name = (conn.name or "").strip()
-        if target["db_type"] == "mysql":
+        if target["db_type"] in ("mysql", "postgres"):
             entry: dict[str, Any] = {
-                "db_type": "mysql",
+                "db_type": target["db_type"],
                 "name": custom_name or _default_name(target),
                 "host": target["host"],
                 "port": target["port"],
@@ -459,7 +479,7 @@ def save_history(conn: ConnInfo) -> None:
         other_names = {h.get("name") for h in history if not _same_target(h, entry)}
         if entry["name"] in other_names:
             base = entry["name"]
-            suffix = "MySQL" if target["db_type"] == "mysql" else "Oracle"
+            suffix = {"mysql": "MySQL", "postgres": "PG"}.get(target["db_type"], "Oracle")
             candidate = f"{base} ({suffix})"
             n = 2
             while candidate in other_names:
@@ -631,7 +651,7 @@ class Session:
     def name(self) -> str:
         if (self.conn.name or "").strip():
             return self.conn.name.strip()
-        if self.db_type == "mysql":
+        if self.db_type in ("mysql", "postgres"):
             return f"{self.conn.user.strip()}@{self.conn.database.strip() or self.conn.host.strip()}"
         return f"{self.conn.user.strip()}@{self.conn.sid.strip()}"
 
@@ -651,12 +671,14 @@ _RUNNING_LOCK = threading.Lock()
 
 def prepare_conn(conn: ConnInfo) -> ConnInfo:
     """Validate fields, normalize defaults, and fill in saved password when empty."""
-    db_type = conn.db_type
+    db_type = _normalize_db_type(conn.db_type)
     port = int(conn.port or _default_port(db_type))
     host = conn.host.strip()
     user = conn.user.strip()
     sid = (conn.sid or conn.database).strip() if db_type == "oracle" else ""
-    database = (conn.database or conn.sid).strip() if db_type == "mysql" else ""
+    database = (conn.database or conn.sid).strip() if db_type in ("mysql", "postgres") else ""
+    if db_type == "postgres" and not database:
+        database = "postgres"
 
     if not host:
         raise ToolError("请填写主机")
@@ -699,6 +721,8 @@ def open_connection(conn: ConnInfo):
     """One-off connection (test only); session work uses the pool."""
     if conn.db_type == "mysql":
         return open_mysql_connection(conn)
+    if conn.db_type == "postgres":
+        return pg_backend.open_pg_connection(conn, CONNECT_TIMEOUT_S, ToolError)
     return oracledb.connect(
         user=conn.user.strip(),
         password=conn.password,
@@ -729,6 +753,27 @@ def create_session(conn: ConnInfo) -> Session:
             cur.execute("SELECT 1")
             cur.fetchone()
             cur.close()
+        except Exception:
+            if db is not None:
+                new_pool.release(db, discard=True)
+            new_pool.close(force=True)
+            raise
+        else:
+            new_pool.release(db)
+    elif conn.db_type == "postgres":
+        new_pool = pg_backend.PostgresPool(
+            conn,
+            max_size=POOL_MAX,
+            wait_timeout=POOL_WAIT_MS / 1000.0,
+            connect_timeout_s=CONNECT_TIMEOUT_S,
+            error_cls=ToolError,
+        )
+        db = None
+        try:
+            db = new_pool.acquire()
+            with db.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
         except Exception:
             if db is not None:
                 new_pool.release(db, discard=True)
@@ -888,7 +933,12 @@ def grid_cell(v: Any) -> str | None:
         return _fmt_decimal(v)
     if isinstance(v, timedelta):
         return _fmt_timedelta(v)
-    if isinstance(v, (bytes, bytearray)):
+    if isinstance(v, (dict, list)):
+        s = json.dumps(v, ensure_ascii=False)
+        if len(s) > CELL_MAX_CHARS:
+            return f"{s[:CELL_MAX_CHARS]}…（共 {len(s)} 字符，已截断，导出 CSV 可得全文）"
+        return s
+    if isinstance(v, (bytes, bytearray, memoryview)):
         return _fmt_bytes(bytes(v))
     return str(v)
 
@@ -900,13 +950,16 @@ def export_cell(v: Any) -> str:
         return _fmt_decimal(v)
     if isinstance(v, timedelta):
         return _fmt_timedelta(v)
-    if isinstance(v, (bytes, bytearray)):
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, (bytes, bytearray, memoryview)):
         return bytes(v).hex().upper()
     return str(v)
 
 
 _NUMERIC_TYPES = {
     "NUMBER",
+    "NUMERIC",
     "BINARY_DOUBLE",
     "BINARY_FLOAT",
     "BINARY_INTEGER",
@@ -914,10 +967,14 @@ _NUMERIC_TYPES = {
     "SMALLINT",
     "MEDIUMINT",
     "INT",
+    "INTEGER",
     "BIGINT",
     "FLOAT",
+    "REAL",
     "DOUBLE",
+    "DOUBLE PRECISION",
     "DECIMAL",
+    "MONEY",
     "YEAR",
 }
 
@@ -1100,13 +1157,15 @@ def status():
         "client_error": CLIENT_ERROR,
         "mysql_available": MYSQL_ERROR == "",
         "mysql_error": MYSQL_ERROR,
+        "postgres_available": PG_ERROR == "",
+        "postgres_error": PG_ERROR,
         "connected": session is not None,
         **(session.describe() if session else {}),
     }
 
 
 def _with_pwd_whitespace_hint(err: ToolError, conn: ConnInfo) -> ToolError:
-    if conn.password and conn.password != conn.password.strip() and err.extra.get("ora") in ("MYSQL-1045", "ORA-01017"):
+    if conn.password and conn.password != conn.password.strip() and err.extra.get("ora") in ("MYSQL-1045", "ORA-01017", "PG-28P01", "PG-28000"):
         err.message = f"{err.message}（注意：输入的密码前后包含空格，共 {len(conn.password)} 位，请点密码框右侧眼睛检查）"
     return err
 
@@ -1118,7 +1177,7 @@ def test_connection(conn: ConnInfo):
         db = open_connection(conn)
         try:
             cur = db.cursor()
-            cur.execute("SELECT 1" if conn.db_type == "mysql" else "SELECT 1 FROM DUAL")
+            cur.execute("SELECT 1" if conn.db_type in ("mysql", "postgres") else "SELECT 1 FROM DUAL")
             cur.fetchone()
             cur.close()
         finally:
@@ -1178,6 +1237,8 @@ def get_schema(session_id: str = ""):
     try:
         if session.db_type == "mysql":
             return _get_schema_mysql(session)
+        if session.db_type == "postgres":
+            return pg_backend.get_schema_postgres(session)
         return _get_schema_oracle(session)
     except ToolError:
         raise
@@ -1408,6 +1469,8 @@ def get_table_detail(table: str, session_id: str = ""):
     try:
         if session.db_type == "mysql":
             return _get_table_detail_mysql(session, owner, tbl)
+        if session.db_type == "postgres":
+            return pg_backend.get_table_detail_postgres(session, owner, tbl, _fmt_int, _fmt_size, ToolError)
         return _get_table_detail_oracle(session, owner, tbl)
     except ToolError:
         raise
@@ -1872,6 +1935,11 @@ def execute_sql(query: SqlQuery):
 
     if session.db_type == "mysql":
         return _execute_mysql(session, query, sql, keyword)
+    if session.db_type == "postgres":
+        return pg_backend.execute_postgres(
+            session, query, sql, keyword, _RUNNING, _RUNNING_LOCK,
+            _skip_rows, grid_cell, is_numeric, _elapsed_ms, ToolError, db_error,
+        )
     return _execute_oracle(session, query, sql)
 
 
@@ -2154,9 +2222,17 @@ def export_csv(query: ExportQuery):
     session = require_session(query.session_id)
     sql = clean_sql(query.sql)
     # Never execute a write statement just to export it.
-    allowed = _QUERY_KEYWORDS_MYSQL if session.db_type == "mysql" else _QUERY_KEYWORDS_ORACLE
-    if first_keyword(sql, session.db_type) not in allowed:
-        hint = "SELECT / WITH / SHOW / DESC / EXPLAIN" if session.db_type == "mysql" else "SELECT / WITH"
+    if session.db_type == "mysql":
+        allowed = _QUERY_KEYWORDS_MYSQL
+        hint = "SELECT / WITH / SHOW / DESC / EXPLAIN"
+    elif session.db_type == "postgres":
+        allowed = pg_backend.PG_QUERY_KEYWORDS
+        hint = "SELECT / WITH / SHOW / EXPLAIN / VALUES"
+    else:
+        allowed = _QUERY_KEYWORDS_ORACLE
+        hint = "SELECT / WITH"
+    keyword = first_keyword(sql, session.db_type)
+    if keyword not in allowed:
         raise ToolError(f"只能导出查询语句（{hint}）的结果")
 
     buf = io.StringIO()
@@ -2165,7 +2241,11 @@ def export_csv(query: ExportQuery):
     count = 0
     truncated = False
     try:
-        if session.db_type == "mysql":
+        if session.db_type == "postgres":
+            count, truncated = pg_backend.export_postgres(
+                session, sql, keyword, writer, export_cell, EXPORT_MAX_ROWS
+            )
+        elif session.db_type == "mysql":
             with pooled_mysql_connection(session) as (db, mark_discard):
                 tid = db.thread_id()
                 cur = db.cursor(pymysql.cursors.SSCursor)

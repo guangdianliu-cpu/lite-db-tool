@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>DB Tool · Oracle / MySQL</title>
+<title>DB Tool · Oracle / MySQL / PostgreSQL</title>
 <style>
 :root {
   --bg: #f5f6fa;
@@ -43,17 +43,19 @@ body { font-family:var(--font); background:var(--bg); color:var(--text); font-si
 }
 .db-tag.oracle { background:#fff7ed; color:#c2410c; border:1px solid #fed7aa; }
 .db-tag.mysql { background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd; }
+.db-tag.postgres { background:#eef2ff; color:#4338ca; border:1px solid #c7d2fe; }
 .db-switch {
   display:flex; background:#f1f5f9; border:1px solid var(--border); border-radius:6px; padding:2px; gap:2px;
 }
 .db-switch button {
   flex:1; border:none; background:transparent; color:var(--text2); font-size:12px; font-weight:600;
-  padding:5px 8px; border-radius:4px; cursor:pointer; transition:all .15s; font-family:var(--font);
+  padding:5px 6px; border-radius:4px; cursor:pointer; transition:all .15s; font-family:var(--font);
 }
 .db-switch button:hover { color:var(--text); }
 .db-switch button.active { background:var(--card); color:var(--accent); box-shadow:0 1px 2px rgba(0,0,0,.08); }
 .db-switch button.active[data-type="oracle"] { color:#c2410c; }
 .db-switch button.active[data-type="mysql"] { color:#0369a1; }
+.db-switch button.active[data-type="postgres"] { color:#4338ca; }
 .status { display:flex; align-items:center; gap:8px; font-size:13px; min-width:0; }
 .status-dot { width:8px; height:8px; border-radius:50%; background:var(--red); flex-shrink:0; }
 .status-dot.on { background:var(--green); }
@@ -137,6 +139,53 @@ body { font-family:var(--font); background:var(--bg); color:var(--text); font-si
 }
 .table-item .op:hover { color:var(--accent); background:#fff; }
 .table-more-hint { text-align:center; font-size:11px; color:var(--text2); padding:8px; }
+
+.exec-hist-item {
+  padding:7px 8px; border-radius:6px; cursor:pointer; border-left:3px solid transparent;
+  display:flex; flex-direction:column; gap:3px; border-bottom:1px solid #f1f5f9;
+}
+.exec-hist-item:hover { background:#f0f4ff; }
+.exec-hist-top { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:11px; }
+.exec-hist-left { display:flex; align-items:center; gap:5px; min-width:0; flex:1; }
+.exec-hist-conn { font-weight:600; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.exec-hist-time { color:#94a3b8; font-size:10px; flex-shrink:0; font-family:var(--mono); }
+.exec-hist-dot { width:6px; height:6px; border-radius:50%; flex-shrink:0; }
+.exec-hist-dot.ok { background:var(--green); }
+.exec-hist-dot.error { background:var(--red); }
+.exec-hist-dot.cancelled { background:#94a3b8; }
+.exec-hist-sql {
+  font-family:var(--mono); font-size:11.5px; color:#334155; line-height:1.4;
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; word-break:break-all;
+}
+.exec-hist-foot { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:10.5px; color:var(--text2); }
+.exec-hist-ops { display:flex; gap:2px; visibility:hidden; flex-shrink:0; }
+.exec-hist-item:hover .exec-hist-ops { visibility:visible; }
+.exec-hist-ops .op { color:var(--text2); cursor:pointer; font-size:11px; padding:1px 4px; border-radius:3px; }
+.exec-hist-ops .op:hover { color:var(--accent); background:#fff; }
+.exec-hist-ops .op.del:hover { color:var(--red); }
+
+.sql-tabs-bar {
+  display:flex; align-items:center; gap:4px; min-width:0; flex:1; overflow-x:auto;
+  scrollbar-width:none;
+}
+.sql-tabs-bar::-webkit-scrollbar { display:none; }
+.sql-tab {
+  display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:6px;
+  border:1px solid transparent; background:#f8fafc; color:var(--text2); font-size:12px; font-weight:500;
+  cursor:pointer; white-space:nowrap; max-width:160px; flex-shrink:0; font-family:var(--font);
+  transition:all .12s;
+}
+.sql-tab:hover { color:var(--text); background:#eef2f7; }
+.sql-tab.active { background:var(--accent-soft); color:var(--accent-hover); border-color:#bfdbfe; font-weight:600; }
+.sql-tab .sql-tab-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sql-tab .sql-tab-close { font-size:13px; line-height:1; color:var(--text2); padding:0 2px; border-radius:3px; }
+.sql-tab .sql-tab-close:hover { color:var(--red); background:#fff; }
+.sql-tab-add {
+  border:1px dashed var(--border); background:transparent; color:var(--text2);
+  width:24px; height:24px; border-radius:6px; cursor:pointer; font-size:14px; line-height:1;
+  display:inline-flex; align-items:center; justify-content:center; flex-shrink:0;
+}
+.sql-tab-add:hover { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
 .sidebar-section { padding:12px 14px 10px; border-bottom:1px solid var(--border); flex-shrink:0; }
 .sidebar-section.history { flex:1; min-height:120px; display:flex; flex-direction:column; padding-bottom:8px; }
 .sidebar-section.conn-form { border-bottom:none; max-height:62%; overflow-y:auto; }
@@ -487,7 +536,7 @@ body.resizing { cursor:row-resize; user-select:none; }
 <div class="app">
 
   <div class="header">
-    <h1>DB Tool <span class="brand-sub">Oracle / MySQL</span></h1>
+    <h1>DB Tool <span class="brand-sub">Oracle / MySQL / PostgreSQL</span></h1>
     <div class="status">
       <span class="status-dot" id="status-dot"></span>
       <span class="db-tag" id="status-db-tag" hidden></span>
@@ -503,6 +552,7 @@ body.resizing { cursor:row-resize; user-select:none; }
       <div class="sidebar-tabs" role="tablist">
         <button type="button" class="sidebar-tab active" data-tab="conn" onclick="setSidebarTab('conn')">连接</button>
         <button type="button" class="sidebar-tab" data-tab="tables" onclick="setSidebarTab('tables')">表结构<span class="tab-count" id="schema-count" hidden>0</span></button>
+        <button type="button" class="sidebar-tab" data-tab="history" onclick="setSidebarTab('history')">历史<span class="tab-count" id="exec-hist-count" hidden>0</span></button>
       </div>
 
       <div class="sidebar-pane" id="sidebar-pane-conn">
@@ -526,6 +576,7 @@ body.resizing { cursor:row-resize; user-select:none; }
               <div class="db-switch" id="db-switch" role="radiogroup">
                 <button type="button" data-type="oracle" class="active" onclick="setDbType('oracle', { fromUser: true })">Oracle</button>
                 <button type="button" data-type="mysql" onclick="setDbType('mysql', { fromUser: true })">MySQL</button>
+                <button type="button" data-type="postgres" onclick="setDbType('postgres', { fromUser: true })">PG</button>
               </div>
             </div>
             <div class="form-group">
@@ -583,14 +634,27 @@ body.resizing { cursor:row-resize; user-select:none; }
         </div>
         <div class="table-list" id="table-list"></div>
       </div>
+
+      <div class="sidebar-pane" id="sidebar-pane-history" hidden>
+        <div class="table-browser-head">
+          <div class="table-search-row">
+            <input id="exec-hist-search" placeholder="搜索历史 SQL 或连接名…" autocomplete="off">
+            <button type="button" class="btn btn-ghost btn-xs" onclick="clearExecHistory()" title="清空执行历史">清空</button>
+          </div>
+          <div class="table-filter-row">
+            <span class="table-filter-meta" id="exec-hist-meta">仅保存在本机浏览器</span>
+          </div>
+        </div>
+        <div class="table-list" id="exec-hist-list"></div>
+      </div>
     </aside>
 
     <div class="main" id="main">
       <div class="card editor-card">
         <div class="card-head">
-          <span class="card-title">SQL 编辑器</span>
+          <div class="sql-tabs-bar" id="sql-tabs-bar" title="双击标签页可重命名"></div>
           <div class="toolbar">
-            <button class="btn btn-ghost btn-sm" onclick="inspectTableFromEditor()" title="查看光标所在表或当前 SQL 的表结构（F4）">表结构</button>
+            <button class="btn btn-ghost btn-sm" onclick="inspectTableFromEditor()" title="查看光标所在表或当前 SQL 的表结构（F4 / Ctrl+B）">表结构</button>
             <button class="btn btn-ghost btn-sm" onclick="formatSqlLines()" title="Ctrl+Alt+L">格式化</button>
             <button class="btn btn-ghost btn-sm" onclick="clearEditor()" title="Ctrl+L，可用 Ctrl+Z 撤销">清空</button>
             <button class="btn btn-primary btn-sm" id="btn-execute" onclick="onExecuteButton()" title="Ctrl+Enter">▶ 执行</button>
@@ -680,7 +744,7 @@ body.resizing { cursor:row-resize; user-select:none; }
             </div>
             <div class="struct-subtools">
               <input id="col-filter" placeholder="过滤字段名或备注…" autocomplete="off">
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-cols" onclick="copyColumnsTsv()" title="制表符分隔，可直接粘贴到 Excel / 飞书">复制字段</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-cols" onclick="copyColumnsTsv()" title="制表符分隔，可直接粘贴到 Excel / 表格软件">复制字段</button>
               <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-ddl" onclick="copyCurrentDdl()" hidden>复制 DDL</button>
             </div>
           </div>
@@ -704,23 +768,31 @@ const $ = id => document.getElementById(id);
 const APP_ID = 'oracledb-tool';
 const LS = {
   sql: APP_ID + '.sql',
+  tabs: APP_ID + '.sqlTabs',
+  activeTabId: APP_ID + '.activeTabId',
+  execHistory: APP_ID + '.execHistory',
   editorHeight: APP_ID + '.editorHeight',
   pageSize: APP_ID + '.pageSize',
   lastConn: APP_ID + '.lastConn',
 };
+
+const EXEC_HISTORY_LIMIT = 100;
 
 let schema = null;
 let schemaLoading = false;
 let session = null;          // { session_id, db_type, name, host, port, sid, database, user }
 let serverInfo = null;
 let formDbType = 'oracle';
-let sidebarTab = 'conn';     // 'conn' | 'tables'
+let sidebarTab = 'conn';     // 'conn' | 'tables' | 'history'
 let tableTypeFilter = 'ALL'; // 'ALL' | 'TABLE' | 'VIEW'
 let bottomTab = 'result';    // 'result' | 'struct'
 let structSubTab = 'columns';// 'columns' | 'indexes' | 'ddl'
 let selectedTableName = '';
 let currentTableDetail = null;
 let tableDetailCache = {};   // tableName -> detail payload (cleared on session change / refresh)
+let sqlTabs = [];            // [{ id, title, sql, cursorStart, cursorEnd, scrollTop }]
+let activeSqlTabId = '';
+let execHistory = [];        // [{ id, ts, db_type, connName, sql, status, summary, elapsed_ms }]
 let historyCache = [];
 let connecting = false;
 let running = null;          // { requestId, startedAt, timer }
@@ -858,12 +930,28 @@ const MYSQL_SQL_KEYWORDS = [
   'REGEXP', 'RLIKE', 'STRAIGHT_JOIN',
 ];
 
+const POSTGRES_SQL_KEYWORDS = [
+  ...COMMON_SQL_KEYWORDS,
+  'LIMIT', 'OFFSET', 'ILIKE', 'SIMILAR TO', 'RETURNING', 'EXPLAIN', 'EXPLAIN ANALYZE', 'SHOW',
+  'FULL JOIN', 'INTERSECT', 'EXCEPT', 'LATERAL', 'NULLS FIRST', 'NULLS LAST',
+  'NULLIF', 'CONCAT', 'CONCAT_WS', 'STRING_AGG', 'ARRAY_AGG', 'JSON_AGG', 'JSONB_AGG',
+  'SUBSTRING', 'POSITION', 'CAST', 'TO_CHAR', 'TO_DATE', 'TO_TIMESTAMP', 'TO_NUMBER',
+  'NOW', 'CURRENT_DATE', 'CURRENT_TIMESTAMP', 'DATE_TRUNC', 'EXTRACT', 'AGE', 'GENERATE_SERIES',
+  'SERIAL', 'BIGSERIAL', 'JSONB', 'UUID', 'TEXT', 'BOOLEAN',
+];
+
 function isMysqlSession() {
   return Boolean(session && session.db_type === 'mysql');
 }
 
+function isPostgresSession() {
+  return Boolean(session && session.db_type === 'postgres');
+}
+
 function activeSqlKeywords() {
-  return isMysqlSession() ? MYSQL_SQL_KEYWORDS : ORACLE_SQL_KEYWORDS;
+  if (isMysqlSession()) return MYSQL_SQL_KEYWORDS;
+  if (isPostgresSession()) return POSTGRES_SQL_KEYWORDS;
+  return ORACLE_SQL_KEYWORDS;
 }
 
 const TABLE_CONTEXT = /\b(FROM|JOIN|INTO|UPDATE|TABLE|USING|VIEW|DESC|DESCRIBE)\s*$/i;
@@ -1047,11 +1135,22 @@ function guessSqlTables(sql) {
 // ── Connection ─────────────────────────────────────────
 
 function normDbType(x) {
-  return String((x && x.db_type) || 'oracle').toLowerCase() === 'mysql' ? 'mysql' : 'oracle';
+  const s = String((x && x.db_type) || 'oracle').toLowerCase();
+  if (s === 'mysql' || s === 'mariadb') return 'mysql';
+  if (s === 'postgres' || s === 'postgresql' || s === 'pg') return 'postgres';
+  return 'oracle';
+}
+
+function dbTypeLabel(dbType) {
+  if (dbType === 'mysql') return 'MySQL';
+  if (dbType === 'postgres') return 'PG';
+  return 'Oracle';
 }
 
 function defaultPortFor(dbType) {
-  return dbType === 'mysql' ? 3306 : 1521;
+  if (dbType === 'mysql') return 3306;
+  if (dbType === 'postgres') return 5432;
+  return 1521;
 }
 
 function targetOf(x) {
@@ -1059,8 +1158,9 @@ function targetOf(x) {
   const host = ((x && x.host) || '').trim();
   const port = Number(x && x.port) || defaultPortFor(db_type);
   const user = ((x && x.user) || '').trim();
-  if (db_type === 'mysql') {
-    const database = ((x && (x.database || x.sid)) || '').trim();
+  if (db_type === 'mysql' || db_type === 'postgres') {
+    let database = ((x && (x.database || x.sid)) || '').trim();
+    if (db_type === 'postgres' && !database) database = 'postgres';
     return { db_type, host, port, database, sid: '', user };
   }
   const sid = ((x && (x.sid || x.database)) || '').trim();
@@ -1071,7 +1171,7 @@ function sameTarget(a, b) {
   if (!a || !b) return false;
   const x = targetOf(a), y = targetOf(b);
   if (x.db_type !== y.db_type || x.host !== y.host || x.port !== y.port) return false;
-  if (x.db_type === 'mysql') {
+  if (x.db_type === 'mysql' || x.db_type === 'postgres') {
     return x.database === y.database && x.user === y.user;
   }
   return x.sid.toUpperCase() === y.sid.toUpperCase() && x.user.toUpperCase() === y.user.toUpperCase();
@@ -1079,24 +1179,30 @@ function sameTarget(a, b) {
 
 function addrOf(x) {
   const t = targetOf(x);
-  if (t.db_type === 'mysql') {
+  if (t.db_type === 'mysql' || t.db_type === 'postgres') {
     return `${t.user}@${t.host}:${t.port}${t.database ? '/' + t.database : ''}`;
   }
   return `${t.user}@${t.host}:${t.port}/${t.sid}`;
 }
 
 function setDbType(type, { preservePort = false, fromUser = false } = {}) {
-  const nextType = String(type || 'oracle').toLowerCase() === 'mysql' ? 'mysql' : 'oracle';
+  const nextType = normDbType({ db_type: type });
   const changed = nextType !== formDbType;
   formDbType = nextType;
   document.querySelectorAll('#db-switch button').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.type === nextType);
   });
-  $('db-field-label').textContent = nextType === 'mysql' ? '数据库' : 'SID';
-  $('sid').placeholder = nextType === 'mysql' ? '例如 mydb（可留空）' : '例如 orcl';
+  $('db-field-label').textContent = nextType === 'oracle' ? 'SID' : '数据库';
+  if (nextType === 'mysql') {
+    $('sid').placeholder = '例如 mydb（可留空）';
+  } else if (nextType === 'postgres') {
+    $('sid').placeholder = '例如 postgres（默认 postgres）';
+  } else {
+    $('sid').placeholder = '例如 orcl';
+  }
   if (!preservePort) {
     const curPort = $('port').value.trim();
-    if (!curPort || curPort === '1521' || curPort === '3306') {
+    if (!curPort || curPort === '1521' || curPort === '3306' || curPort === '5432') {
       $('port').value = String(defaultPortFor(nextType));
     }
   }
@@ -1109,6 +1215,8 @@ function setDbType(type, { preservePort = false, fromUser = false } = {}) {
   }
   if (nextType === 'mysql' && serverInfo && serverInfo.mysql_error) {
     connMsg('未安装 PyMySQL 驱动，请先运行：python -m pip install -r requirements.txt', 'error');
+  } else if (nextType === 'postgres' && serverInfo && serverInfo.postgres_error) {
+    connMsg('未安装 psycopg 驱动，请先运行：python -m pip install "psycopg[binary]"', 'error');
   }
   refreshPasswordHint();
 }
@@ -1155,6 +1263,25 @@ function tryParseJdbcUrl(raw) {
     return true;
   }
 
+  // jdbc:postgresql://host[:port][/database][?params]
+  const pg = text.match(/^jdbc:postgresql:\/\/([^\/:?#]+)(?::(\d+))?(?:\/([^?#]*))?/i);
+  if (pg) {
+    setDbType('postgres', { preservePort: true, fromUser: true });
+    $('host').value = pg[1].trim();
+    $('port').value = pg[2] || '5432';
+    $('sid').value = pg[3] ? decodeURIComponent(pg[3].trim()) : 'postgres';
+    const info = getConnInfo();
+    const curName = $('conn-name').value.trim();
+    if (curName && historyCache.some(h => h.name === curName && !sameTarget(h, info))) {
+      $('conn-name').value = '';
+    }
+    refreshPasswordHint();
+    toast('已自动解析 PostgreSQL JDBC 连接信息');
+    if (!$('user').value.trim()) $('user').focus();
+    else if (!$('password').value) $('password').focus();
+    return true;
+  }
+
   // jdbc:oracle:thin:@[//]host[:port][:sid|/service]
   const ora = text.match(/^jdbc:oracle:thin:@(?:\/\/)?([^\/:?#]+)(?::(\d+))?(?:[:\/]([^?#]*))?/i);
   if (ora) {
@@ -1185,7 +1312,7 @@ function getConnInfo() {
     host: $('host').value.trim(),
     port: parseInt($('port').value, 10) || defPort,
     sid: formDbType === 'oracle' ? dbVal : '',
-    database: formDbType === 'mysql' ? dbVal : '',
+    database: formDbType === 'oracle' ? '' : (dbVal || (formDbType === 'postgres' ? 'postgres' : '')),
     user: $('user').value.trim(),
     password: $('password').value,
   };
@@ -1197,7 +1324,7 @@ function fillForm(h) {
   $('conn-name').value = (h && h.name) || '';
   $('host').value = t.host;
   $('port').value = String(t.port);
-  $('sid').value = t.db_type === 'mysql' ? t.database : t.sid;
+  $('sid').value = t.db_type === 'oracle' ? t.sid : t.database;
   $('user').value = t.user;
   $('password').value = '';
   $('password').type = 'password';
@@ -1233,7 +1360,7 @@ function setSession(s) {
   const tag = $('status-db-tag');
   if (session) {
     dot.className = 'status-dot on';
-    tag.textContent = session.db_type === 'mysql' ? 'MySQL' : 'Oracle';
+    tag.textContent = dbTypeLabel(session.db_type);
     tag.className = 'db-tag ' + session.db_type;
     tag.hidden = false;
     $('status-text').textContent = session.name;
@@ -1247,7 +1374,7 @@ function setSession(s) {
     $('status-text').textContent = '未连接';
     $('status-addr').textContent = '';
     $('btn-disconnect').hidden = true;
-    document.title = 'DB Tool · Oracle / MySQL';
+    document.title = 'DB Tool · Oracle / MySQL / PostgreSQL';
     schema = null;
   }
   if (prevSid !== nextSid) {
@@ -1281,10 +1408,10 @@ function lastConnTarget() {
 
 function validateConnInfo(info) {
   const t = targetOf(info);
-  if (t.db_type === 'mysql') {
-    if (!t.host || !t.user) return '请填写主机和用户名';
-  } else {
+  if (t.db_type === 'oracle') {
     if (!t.host || !t.sid || !t.user) return '请填写主机、SID 和用户名';
+  } else {
+    if (!t.host || !t.user) return '请填写主机和用户名';
   }
   return '';
 }
@@ -1456,19 +1583,341 @@ async function refreshSchema() {
   toast('表列表已刷新');
 }
 
+// ── Multi-Tab SQL Editor & Execution History ───────────
+
+function makeSqlTab(title, sql = '') {
+  return {
+    id: 't_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    title,
+    sql,
+    cursorStart: sql.length,
+    cursorEnd: sql.length,
+    scrollTop: 0,
+  };
+}
+
+function nextSqlTabTitle() {
+  const used = new Set(sqlTabs.map(t => t.title));
+  let n = sqlTabs.length + 1;
+  while (used.has(`查询 ${n}`)) n++;
+  return `查询 ${n}`;
+}
+
+function saveSqlTabs() {
+  const cur = sqlTabs.find(t => t.id === activeSqlTabId);
+  if (cur) {
+    cur.sql = editor.value;
+    cur.cursorStart = editor.selectionStart;
+    cur.cursorEnd = editor.selectionEnd;
+    cur.scrollTop = editor.scrollTop;
+  }
+  lsSet(LS.tabs, JSON.stringify(sqlTabs));
+  lsSet(LS.activeTabId, activeSqlTabId);
+  if (cur) lsSet(LS.sql, cur.sql);
+}
+
+function loadSqlTabs() {
+  let loaded = null;
+  try {
+    const raw = lsGet(LS.tabs);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length) {
+        loaded = parsed.map((t, i) => ({
+          id: String(t.id || ('t_' + i)),
+          title: String(t.title || `查询 ${i + 1}`),
+          sql: String(t.sql || ''),
+          cursorStart: Number(t.cursorStart) || 0,
+          cursorEnd: Number(t.cursorEnd) || 0,
+          scrollTop: Number(t.scrollTop) || 0,
+        }));
+      }
+    }
+  } catch (_) { /* fallback below */ }
+
+  if (!loaded) {
+    const legacySql = lsGet(LS.sql) || '';
+    loaded = [makeSqlTab('查询 1', legacySql)];
+  }
+  sqlTabs = loaded;
+  const savedActive = lsGet(LS.activeTabId);
+  const hit = sqlTabs.find(t => t.id === savedActive) || sqlTabs[0];
+  activeSqlTabId = hit.id;
+  editor.value = hit.sql;
+  renderSqlTabs();
+}
+
+function renderSqlTabs() {
+  const bar = $('sql-tabs-bar');
+  const canClose = sqlTabs.length > 1;
+  bar.innerHTML = sqlTabs.map(t => {
+    const active = t.id === activeSqlTabId;
+    return `<div class="sql-tab${active ? ' active' : ''}" data-tab-id="${esc(t.id)}" title="${esc(t.title)}（双击重命名）">
+      <span class="sql-tab-title">${esc(t.title)}</span>
+      ${canClose ? `<span class="sql-tab-close" data-close-tab="${esc(t.id)}" title="关闭标签页">×</span>` : ''}
+    </div>`;
+  }).join('') + `<button type="button" class="sql-tab-add" onclick="addSqlTab()" title="新建查询标签页（Ctrl+Alt+T）">＋</button>`;
+}
+
+function switchSqlTab(id) {
+  if (id === activeSqlTabId) return;
+  saveSqlTabs();
+  const target = sqlTabs.find(t => t.id === id);
+  if (!target) return;
+  activeSqlTabId = target.id;
+  editor.value = target.sql;
+  renderSqlTabs();
+  syncEditorHighlight();
+  const pos = Math.min(target.cursorStart || 0, editor.value.length);
+  const end = Math.min(target.cursorEnd || pos, editor.value.length);
+  editor.focus();
+  editor.setSelectionRange(pos, end);
+  editor.scrollTop = target.scrollTop || 0;
+  syncEditorScroll();
+  syncEditorCaret();
+  saveSqlTabs();
+}
+
+function addSqlTab(initialSql = '', customTitle = '') {
+  saveSqlTabs();
+  const tab = makeSqlTab(customTitle || nextSqlTabTitle(), initialSql);
+  sqlTabs.push(tab);
+  activeSqlTabId = tab.id;
+  editor.value = tab.sql;
+  renderSqlTabs();
+  syncEditorHighlight();
+  editor.focus();
+  editor.setSelectionRange(tab.sql.length, tab.sql.length);
+  editor.scrollTop = 0;
+  syncEditorScroll();
+  syncEditorCaret();
+  saveSqlTabs();
+  const bar = $('sql-tabs-bar');
+  bar.scrollLeft = bar.scrollWidth;
+}
+
+function closeSqlTab(id) {
+  if (sqlTabs.length <= 1) return;
+  const idx = sqlTabs.findIndex(t => t.id === id);
+  if (idx < 0) return;
+  const tab = sqlTabs[idx];
+  const curSql = tab.id === activeSqlTabId ? editor.value : tab.sql;
+  if (curSql.trim() && !confirm(`关闭标签页「${tab.title}」？其中的 SQL 将不再保留。`)) return;
+  sqlTabs.splice(idx, 1);
+  if (activeSqlTabId === id) {
+    const next = sqlTabs[Math.max(0, idx - 1)] || sqlTabs[0];
+    activeSqlTabId = next.id;
+    editor.value = next.sql;
+    syncEditorHighlight();
+    editor.focus();
+    editor.setSelectionRange(Math.min(next.cursorStart || 0, editor.value.length), Math.min(next.cursorEnd || 0, editor.value.length));
+    syncEditorCaret();
+  }
+  renderSqlTabs();
+  saveSqlTabs();
+}
+
+function renameSqlTab(id) {
+  const tab = sqlTabs.find(t => t.id === id);
+  if (!tab) return;
+  const next = prompt('重命名查询标签页：', tab.title);
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed) return;
+  tab.title = trimmed.slice(0, 32);
+  renderSqlTabs();
+  saveSqlTabs();
+}
+
+$('sql-tabs-bar').addEventListener('click', (e) => {
+  const closeBtn = e.target.closest('[data-close-tab]');
+  if (closeBtn) {
+    e.stopPropagation();
+    closeSqlTab(closeBtn.dataset.closeTab);
+    return;
+  }
+  const tabEl = e.target.closest('.sql-tab');
+  if (tabEl) switchSqlTab(tabEl.dataset.tabId);
+});
+
+$('sql-tabs-bar').addEventListener('dblclick', (e) => {
+  const tabEl = e.target.closest('.sql-tab');
+  if (tabEl) renameSqlTab(tabEl.dataset.tabId);
+});
+
+function loadExecHistory() {
+  try {
+    const raw = lsGet(LS.execHistory);
+    const parsed = raw ? JSON.parse(raw) : [];
+    execHistory = Array.isArray(parsed) ? parsed.slice(0, EXEC_HISTORY_LIMIT) : [];
+  } catch (_) {
+    execHistory = [];
+  }
+  updateExecHistoryBadge();
+}
+
+function saveExecHistory() {
+  lsSet(LS.execHistory, JSON.stringify(execHistory.slice(0, EXEC_HISTORY_LIMIT)));
+  updateExecHistoryBadge();
+}
+
+function updateExecHistoryBadge() {
+  const el = $('exec-hist-count');
+  el.textContent = String(execHistory.length);
+  el.hidden = execHistory.length === 0;
+}
+
+function recordExecHistory({ sql, status, summary, elapsed_ms }) {
+  if (!sql || !sql.trim()) return;
+  const dbType = session ? normDbType(session) : 'oracle';
+  const connName = session ? session.name : '';
+  const entry = {
+    id: 'h_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    ts: Date.now(),
+    db_type: dbType,
+    connName,
+    sql: sql.trim(),
+    status,
+    summary: summary || '',
+    elapsed_ms: elapsed_ms || 0,
+  };
+  // Merge if identical to most recent entry on same connection
+  if (execHistory.length && execHistory[0].sql === entry.sql && execHistory[0].connName === entry.connName) {
+    execHistory[0] = entry;
+  } else {
+    execHistory.unshift(entry);
+    if (execHistory.length > EXEC_HISTORY_LIMIT) execHistory.length = EXEC_HISTORY_LIMIT;
+  }
+  saveExecHistory();
+  if (sidebarTab === 'history') renderExecHistory();
+}
+
+function fmtHistTime(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  if (d.toDateString() === now.toDateString()) return hm;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function renderExecHistory() {
+  const list = $('exec-hist-list');
+  const meta = $('exec-hist-meta');
+  const q = ($('exec-hist-search').value || '').trim().toLowerCase();
+  const filtered = execHistory.filter(h =>
+    !q || h.sql.toLowerCase().includes(q) || (h.connName || '').toLowerCase().includes(q) || (h.summary || '').toLowerCase().includes(q)
+  );
+  meta.textContent = execHistory.length
+    ? (q ? `${filtered.length}/${execHistory.length} 条` : `共 ${execHistory.length} 条（本地保存）`)
+    : '仅保存在本机浏览器';
+
+  if (!filtered.length) {
+    list.innerHTML = `<div class="history-hint" style="padding:12px 6px">${execHistory.length ? '没有匹配的执行记录。' : '还没有 SQL 执行记录，执行查询后会自动记录在这里。'}</div>`;
+    return;
+  }
+
+  list.innerHTML = filtered.map(h => {
+    const dbType = normDbType(h);
+    const metaText = [h.summary, h.elapsed_ms ? fmtElapsed(h.elapsed_ms) : ''].filter(Boolean).join(' · ');
+    return `<div class="exec-hist-item" data-hid="${esc(h.id)}" title="点击载入到编辑器">
+      <div class="exec-hist-top">
+        <span class="exec-hist-left">
+          <span class="exec-hist-dot ${esc(h.status || 'ok')}"></span>
+          <span class="db-tag ${dbType}">${dbTypeLabel(dbType)}</span>
+          <span class="exec-hist-conn">${esc(h.connName || '未命名')}</span>
+        </span>
+        <span class="exec-hist-time">${esc(fmtHistTime(h.ts))}</span>
+      </div>
+      <div class="exec-hist-sql">${esc(h.sql)}</div>
+      <div class="exec-hist-foot">
+        <span>${esc(metaText)}</span>
+        <span class="exec-hist-ops">
+          <span class="op" data-h-tab="${esc(h.id)}" title="在新标签页打开">新页</span>
+          <span class="op" data-h-insert="${esc(h.id)}" title="追加到当前编辑器">插入</span>
+          <span class="op" data-h-copy="${esc(h.id)}" title="复制 SQL">复制</span>
+          <span class="op del" data-h-del="${esc(h.id)}" title="删除">×</span>
+        </span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function clearExecHistory() {
+  if (!execHistory.length) return;
+  if (!confirm(`确定清空全部 ${execHistory.length} 条本地 SQL 执行历史吗？`)) return;
+  execHistory = [];
+  saveExecHistory();
+  renderExecHistory();
+  toast('已清空执行历史');
+}
+
+$('exec-hist-search').addEventListener('input', renderExecHistory);
+
+$('exec-hist-list').addEventListener('click', async (e) => {
+  const findItem = id => execHistory.find(h => h.id === id);
+  const del = e.target.closest('[data-h-del]');
+  if (del) {
+    e.stopPropagation();
+    execHistory = execHistory.filter(h => h.id !== del.dataset.hDel);
+    saveExecHistory();
+    renderExecHistory();
+    return;
+  }
+  const cp = e.target.closest('[data-h-copy]');
+  if (cp) {
+    e.stopPropagation();
+    const h = findItem(cp.dataset.hCopy);
+    if (h && await copyText(h.sql)) toast('已复制历史 SQL');
+    return;
+  }
+  const ins = e.target.closest('[data-h-insert]');
+  if (ins) {
+    e.stopPropagation();
+    const h = findItem(ins.dataset.hInsert);
+    if (!h) return;
+    const prefix = editor.value.trim() ? '\n\n' : '';
+    const pos = editor.value.length;
+    replaceEditorRange(pos, pos, prefix + h.sql + ';');
+    toast('已追加到当前编辑器');
+    return;
+  }
+  const newTab = e.target.closest('[data-h-tab]');
+  if (newTab) {
+    e.stopPropagation();
+    const h = findItem(newTab.dataset.hTab);
+    if (h) addSqlTab(h.sql);
+    return;
+  }
+  const item = e.target.closest('.exec-hist-item');
+  if (!item) return;
+  const h = findItem(item.dataset.hid);
+  if (!h) return;
+  if (!editor.value.trim()) {
+    replaceEditorRange(0, editor.value.length, h.sql);
+  } else {
+    addSqlTab(h.sql);
+    toast('已在新查询标签页中打开');
+  }
+});
+
 // ── Table Browser & Structure Inspector ────────────────
 
 function setSidebarTab(tab) {
-  sidebarTab = tab === 'tables' ? 'tables' : 'conn';
+  sidebarTab = ['conn', 'tables', 'history'].includes(tab) ? tab : 'conn';
   document.querySelectorAll('.sidebar-tab').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.tab === sidebarTab);
   });
   $('sidebar-pane-conn').hidden = sidebarTab !== 'conn';
   $('sidebar-pane-tables').hidden = sidebarTab !== 'tables';
+  $('sidebar-pane-history').hidden = sidebarTab !== 'history';
   if (sidebarTab === 'tables') {
     renderTableList();
     if (session && !schema && !schemaLoading) loadSchema();
     setTimeout(() => $('table-search').focus(), 0);
+  } else if (sidebarTab === 'history') {
+    renderExecHistory();
+    setTimeout(() => $('exec-hist-search').focus(), 0);
   }
 }
 
@@ -1829,6 +2278,11 @@ function qualifiedTableRef(d) {
     if (d.schema && d.schema.toLowerCase() !== curDb) return `${q(d.schema)}.${q(d.name)}`;
     return q(d.name);
   }
+  if (d.db_type === 'postgres') {
+    const q = s => '"' + String(s).replace(/"/g, '""') + '"';
+    if (d.schema && d.schema !== 'public') return `${q(d.schema)}.${q(d.name)}`;
+    return q(d.name);
+  }
   const curUser = (session && session.user || '').toUpperCase();
   if (d.schema && d.schema.toUpperCase() !== curUser) return `${d.schema}.${d.name}`;
   return d.name;
@@ -1836,8 +2290,12 @@ function qualifiedTableRef(d) {
 
 function previewTable(tableName, detail) {
   if (!tableName) return;
-  const ref = detail ? qualifiedTableRef(detail) : (isMysqlSession() ? '`' + tableName.replace(/`/g, '``') + '`' : tableName);
-  const sql = isMysqlSession()
+  let ref = detail ? qualifiedTableRef(detail) : tableName;
+  if (!detail) {
+    if (isMysqlSession()) ref = '`' + tableName.replace(/`/g, '``') + '`';
+    else if (isPostgresSession()) ref = '"' + tableName.replace(/"/g, '""') + '"';
+  }
+  const sql = (isMysqlSession() || isPostgresSession())
     ? `SELECT * FROM ${ref} LIMIT 100`
     : `SELECT * FROM ${ref} WHERE ROWNUM <= 100`;
   executeSql(1, { sql });
@@ -1854,7 +2312,7 @@ function insertSelectForCurrentTable() {
   const cols = (d.columns || []).map(c => c.name);
   const colList = cols.length ? cols.slice(0, 30).join(', ') + (cols.length > 30 ? ' /* ... */' : '') : '*';
   const tblRef = qualifiedTableRef(d);
-  const limitClause = isMysqlSession() ? '\nLIMIT 100;' : '\nWHERE ROWNUM <= 100;';
+  const limitClause = (isMysqlSession() || isPostgresSession()) ? '\nLIMIT 100;' : '\nWHERE ROWNUM <= 100;';
   const snippet = `SELECT ${colList}\nFROM ${tblRef}${limitClause}`;
   const prefix = editor.value.trim() ? '\n\n' : '';
   const pos = editor.value.length;
@@ -1960,7 +2418,7 @@ function renderHistory(history, pending) {
     const isPending = pending && sameTarget(h, pending);
     return `<div class="history-item${active ? ' active' : ''}${isPending ? ' pending' : ''}" data-idx="${i}" title="点击连接 ${esc(addrOf(h))}">
       <div class="info">
-        <span class="name"><span class="db-tag ${dbType}">${dbType === 'mysql' ? 'MySQL' : 'Oracle'}</span><span class="name-text">${esc(h.name)}</span>${active ? '<span class="badge current">当前</span>' : ''}${h.has_password ? '' : '<span class="badge nopwd">未存密码</span>'}</span>
+        <span class="name"><span class="db-tag ${dbType}">${dbTypeLabel(dbType)}</span><span class="name-text">${esc(h.name)}</span>${active ? '<span class="badge current">当前</span>' : ''}${h.has_password ? '' : '<span class="badge nopwd">未存密码</span>'}</span>
         <span class="addr">${esc(addrOf(h))}</span>
       </div>
       <span class="ops">
@@ -2134,15 +2592,23 @@ async function executeSql(page = 1, opts = {}) {
       showResultState('info', '已取消，没有执行。', '', sql);
       return;
     }
-    if (e.code === 'cancelled' || (e.data && (e.data.ora === 'ORA-01013' || e.data.ora === 'MYSQL-1317'))) {
+    if (e.code === 'cancelled' || (e.data && (e.data.ora === 'ORA-01013' || e.data.ora === 'MYSQL-1317' || e.data.ora === 'PG-57014'))) {
+      if (page === 1) recordExecHistory({ sql, status: 'cancelled', summary: '已取消', elapsed_ms: 0 });
       showResultState('info', '已取消执行。', '', sql);
       return;
     }
+    if (page === 1) recordExecHistory({ sql, status: 'error', summary: e.message, elapsed_ms: 0 });
     showResultState('error', '执行失败：' + e.message, e.data && e.data.raw, sql);
     return;
   }
   stopRunning();
   lastSql = sql;
+  if (page === 1) {
+    const summary = data.kind === 'dml'
+      ? `影响 ${data.affected} 行`
+      : (data.total !== null && data.total !== undefined ? `共 ${data.total} 行` : `返回 ${data.row_count} 行`);
+    recordExecHistory({ sql, status: 'ok', summary, elapsed_ms: data.elapsed_ms || 0 });
+  }
   renderResult(data, sql);
 }
 
@@ -3606,6 +4072,12 @@ editor.addEventListener('keydown', e => {
     inspectTableFromEditor();
     return;
   }
+  // Ctrl+Alt+T: New SQL query tab
+  if (e.ctrlKey && e.altKey && !e.shiftKey && (e.key === 't' || e.key === 'T' || e.code === 'KeyT')) {
+    e.preventDefault();
+    addSqlTab();
+    return;
+  }
   // DataGrip: Ctrl+B Go to Declaration (Table / Column)
   if (e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === 'b' || e.key === 'B' || e.code === 'KeyB')) {
     e.preventDefault();
@@ -3664,9 +4136,9 @@ editor.addEventListener('keydown', e => {
 let saveTimer = null;
 function scheduleSave() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => lsSet(LS.sql, editor.value), 300);
+  saveTimer = setTimeout(saveSqlTabs, 300);
 }
-window.addEventListener('pagehide', () => lsSet(LS.sql, editor.value));
+window.addEventListener('pagehide', saveSqlTabs);
 
 editor.addEventListener('input', () => {
   scheduleSave();
@@ -3913,7 +4385,8 @@ function setEditorHeight(h, save) {
 // ── Startup ────────────────────────────────────────────
 
 (async function init() {
-  editor.value = lsGet(LS.sql) || '';
+  loadSqlTabs();
+  loadExecHistory();
   const savedH = parseInt(lsGet(LS.editorHeight) || '', 10);
   setEditorHeight(savedH > 0 ? savedH : Math.round(mainEl.clientHeight * 0.38), false);
   const savedSize = parseInt(lsGet(LS.pageSize) || '', 10);
@@ -3932,7 +4405,7 @@ function setEditorHeight(h, save) {
     return;   // banner already explains how to start the service
   }
   if (serverInfo.client_error) {
-    showBanner('Oracle Instant Client 没有加载成功，Oracle 11g 等老版本会连不上（不影响 MySQL）：' + serverInfo.client_error, 'warn');
+    showBanner('Oracle Instant Client 没有加载成功，Oracle 11g 等老版本会连不上（不影响 MySQL / PostgreSQL）：' + serverInfo.client_error, 'warn');
   }
 
   if (serverInfo.connected) {

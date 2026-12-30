@@ -74,7 +74,7 @@ function Install-Autostart {
     $py = Join-Path (Split-Path -Parent $pyw) "python.exe"
 
     # 依赖不全的话登录时会静默失败，安装时先检查一遍。
-    $check = Start-Process -FilePath $py -ArgumentList '-c "import fastapi, uvicorn, oracledb, pymysql"' `
+    $check = Start-Process -FilePath $py -ArgumentList '-c "import fastapi, uvicorn, oracledb, pymysql, psycopg"' `
         -Wait -PassThru -WindowStyle Hidden
     if ($check.ExitCode -ne 0) {
         throw "Python 依赖不完整，先运行：`"$py`" -m pip install -r `"$Root\requirements.txt`""
