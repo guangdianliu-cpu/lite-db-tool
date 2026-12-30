@@ -226,7 +226,7 @@ body { font-family:var(--font); background:var(--bg); color:var(--text); font-si
 .editor-db-ctx.busy { opacity:.65; }
 .editor-db-ctx select {
   border:none; background:transparent; color:var(--text); font-size:12px; font-weight:600;
-  font-family:var(--font); outline:none; cursor:pointer; max-width:155px;
+  font-family:var(--font); outline:none; cursor:pointer; max-width:175px;
   text-overflow:ellipsis; padding:1px 2px 1px 0;
 }
 .editor-db-ctx:not(.connected) select { color:var(--text2); font-weight:500; }
@@ -1479,10 +1479,21 @@ function updateEditorDbCtx() {
       selectedVal = '__cur__';
     }
   }
+  const groups = { oracle: [], mysql: [], postgres: [] };
   historyCache.forEach((h) => {
-    const label = `[${dbTypeLabel(normDbType(h))}] ${h.name}${h.read_only ? ' (只读)' : ''}`;
-    opts.push(`<option value="${esc(targetKey(h))}">${esc(label)}</option>`);
+    const dt = normDbType(h);
+    const label = `${h.name}${h.read_only ? ' (只读)' : ''}`;
+    (groups[dt] || groups.oracle).push(`<option value="${esc(targetKey(h))}">${esc(label)}</option>`);
   });
+  const nonEmptyTypes = ['oracle', 'mysql', 'postgres'].filter(dt => groups[dt].length > 0);
+  if (nonEmptyTypes.length > 1) {
+    for (const dt of nonEmptyTypes) {
+      const grpLabel = dt === 'mysql' ? 'MySQL' : (dt === 'postgres' ? 'PostgreSQL' : 'Oracle');
+      opts.push(`<optgroup label="${grpLabel}">${groups[dt].join('')}</optgroup>`);
+    }
+  } else if (nonEmptyTypes.length === 1) {
+    opts.push(...groups[nonEmptyTypes[0]]);
+  }
   sel.innerHTML = opts.join('');
   sel.value = selectedVal;
   sel.disabled = connecting || (!session && !historyCache.length);
@@ -3091,20 +3102,24 @@ function computeResultColWidths(data) {
   let totalWidth = rowNumW;
 
   for (let c = 0; c < cols.length; c++) {
-    let maxU = textDisplayUnits(String(cols[c] || ''), 46);
+    const hdrUnits = textDisplayUnits(String(cols[c] || ''), 46);
+    let dataUnits = 0;
     for (let r = 0; r < sampleN; r++) {
       const v = rows[r][c];
       if (v === null || v === undefined) {
-        if (4 > maxU) maxU = 4;
+        if (4 > dataUnits) dataUnits = 4;
       } else {
         const u = textDisplayUnits(String(v), 46);
-        if (u > maxU) {
-          maxU = u;
-          if (maxU >= 46) break;
+        if (u > dataUnits) {
+          dataUnits = u;
+          if (dataUnits >= 46) break;
         }
       }
     }
-    const px = Math.max(68, Math.min(340, Math.ceil(maxU * 7.6) + 24));
+    // Bold uppercase headers need slightly wider per-char budget than cell text.
+    const hdrPx = Math.ceil(hdrUnits * 8.8) + 26;
+    const dataPx = Math.ceil(dataUnits * 7.8) + 24;
+    const px = Math.max(72, Math.min(340, Math.max(hdrPx, dataPx)));
     widths[c] = px;
     totalWidth += px;
   }

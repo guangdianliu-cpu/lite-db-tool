@@ -2528,6 +2528,7 @@ def execute_sql(query: SqlQuery):
 def _execute_oracle(session: Session, query: SqlQuery, sql: str, keyword: str = "") -> dict[str, Any]:
     page = query.page
     page_size = query.page_size
+    offset = (page - 1) * page_size
     started = time.perf_counter()
     try:
         with pooled_connection(session) as db:
@@ -2536,9 +2537,30 @@ def _execute_oracle(session: Session, query: SqlQuery, sql: str, keyword: str = 
                     _RUNNING[query.request_id] = {"db_type": "oracle", "db": db}
             try:
                 cur = db.cursor()
-                cur.arraysize = max(page_size + 1, 500)
-                cur.prefetchrows = page_size + 1
-                cur.execute(sql)
+                used_server_paging = False
+                if offset > 0 and keyword in _QUERY_KEYWORDS_ORACLE:
+                    end_rn = offset + page_size + 1
+                    paged_sql = (
+                        f'SELECT * FROM (SELECT "_dbtool_q".*, ROWNUM AS "_DBTOOL_RN_" '
+                        f'FROM ({sql}\n) "_dbtool_q" WHERE ROWNUM <= {end_rn}) '
+                        f'WHERE "_DBTOOL_RN_" > {offset}'
+                    )
+                    cur.arraysize = page_size + 1
+                    cur.prefetchrows = page_size + 1
+                    try:
+                        cur.execute(paged_sql)
+                        used_server_paging = True
+                    except Exception as exc:  # noqa: BLE001
+                        # Cancelled by user → propagate; duplicate cols / FOR UPDATE etc. → fall back to client skip.
+                        if "ORA-01013" in str(exc):
+                            raise
+                        cur.close()
+                        cur = db.cursor()
+
+                if not used_server_paging:
+                    cur.arraysize = max(page_size + 1, 500)
+                    cur.prefetchrows = page_size + 1
+                    cur.execute(sql)
 
                 if cur.description is None:
                     affected = cur.rowcount
@@ -2564,16 +2586,29 @@ def _execute_oracle(session: Session, query: SqlQuery, sql: str, keyword: str = 
                         "message": f"执行成功，影响 {affected} 行（已提交）",
                     }
 
-                columns = [d[0] for d in cur.description]
-                types = [column_type(d) for d in cur.description]
-                skipped = _skip_rows(cur, (page - 1) * page_size)
-                fetched = cur.fetchmany(page_size + 1)
-                cur.close()
-                has_more = len(fetched) > page_size
-                rows = [[grid_cell(v) for v in row] for row in fetched[:page_size]]
+                if used_server_paging:
+                    desc = cur.description[:-1]
+                    columns = [d[0] for d in desc]
+                    types = [column_type(d) for d in desc]
+                    fetched = cur.fetchmany(page_size + 1)
+                    cur.close()
+                    has_more = len(fetched) > page_size
+                    rows = [[grid_cell(v) for v in row[:-1]] for row in fetched[:page_size]]
+                    skipped = offset
+                else:
+                    columns = [d[0] for d in cur.description]
+                    types = [column_type(d) for d in cur.description]
+                    skipped = _skip_rows(cur, offset)
+                    fetched = cur.fetchmany(page_size + 1)
+                    cur.close()
+                    has_more = len(fetched) > page_size
+                    rows = [[grid_cell(v) for v in row] for row in fetched[:page_size]]
 
-                # Fewer rows than a page → the total is known without running the query again.
-                total = _count_rows_oracle(db, sql) if has_more else skipped + len(rows)
+                # Fewer rows than a page → total is known without re-counting (unless page is beyond end).
+                if has_more or (offset > 0 and not rows):
+                    total = _count_rows_oracle(db, sql)
+                else:
+                    total = skipped + len(rows)
             finally:
                 if query.request_id:
                     with _RUNNING_LOCK:
@@ -2591,7 +2626,7 @@ def _execute_oracle(session: Session, query: SqlQuery, sql: str, keyword: str = 
         "numeric": [is_numeric(t) for t in types],
         "rows": rows,
         "row_count": len(rows),
-        "offset": (page - 1) * page_size,
+        "offset": offset,
         "has_more": has_more,
         "total": total,
         "page": page,
