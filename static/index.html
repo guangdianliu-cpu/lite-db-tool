@@ -217,6 +217,20 @@ body { font-family:var(--font); background:var(--bg); color:var(--text); font-si
   display:inline-flex; align-items:center; justify-content:center; flex-shrink:0;
 }
 .sql-tab-add:hover { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
+.editor-db-ctx {
+  display:inline-flex; align-items:center; gap:5px; padding:2px 8px;
+  border:1px solid var(--border); border-radius:6px; background:#f8fafc;
+  font-size:12px; max-width:250px; flex-shrink:0; transition:border-color .15s, background .15s;
+}
+.editor-db-ctx.connected { background:#f0fdf4; border-color:#bbf7d0; }
+.editor-db-ctx.busy { opacity:.65; }
+.editor-db-ctx select {
+  border:none; background:transparent; color:var(--text); font-size:12px; font-weight:600;
+  font-family:var(--font); outline:none; cursor:pointer; max-width:155px;
+  text-overflow:ellipsis; padding:1px 2px 1px 0;
+}
+.editor-db-ctx:not(.connected) select { color:var(--text2); font-weight:500; }
+.toolbar-sep { width:1px; height:16px; background:var(--border); margin:0 2px; flex-shrink:0; }
 .sidebar-section { padding:12px 14px 10px; border-bottom:1px solid var(--border); flex-shrink:0; }
 .sidebar-section.history { flex:1; min-height:120px; display:flex; flex-direction:column; padding-bottom:8px; }
 .sidebar-section.conn-form { border-bottom:none; max-height:62%; overflow-y:auto; }
@@ -476,21 +490,35 @@ body.resizing { cursor:row-resize; user-select:none; }
   margin:0; padding:12px 14px; font-family:var(--mono); font-size:12px; line-height:1.55;
   color:var(--text); white-space:pre-wrap; word-break:break-word; background:#fafbfc; min-height:100%;
 }
-.result-table { border-collapse:separate; border-spacing:0; font-size:12px; white-space:nowrap; min-width:100%; }
+.result-table {
+  border-collapse:separate; border-spacing:0; font-size:12px; white-space:nowrap;
+  table-layout:fixed;
+}
 .result-table th {
-  background:#f8f9fb; padding:7px 12px; text-align:left; border-bottom:2px solid var(--border);
-  font-weight:600; position:sticky; top:0; z-index:1; cursor:default; user-select:none;
+  background:#f8f9fb; padding:0 10px; height:31px; line-height:31px; text-align:left;
+  border-bottom:2px solid var(--border); font-weight:600; position:sticky; top:0; z-index:2;
+  cursor:default; user-select:none; overflow:hidden; text-overflow:ellipsis; box-sizing:border-box;
 }
 .result-table th:hover { background:#eef2ff; }
-.result-table td { padding:5px 12px; border-bottom:1px solid #eceff2; }
-.result-table .cell { max-width:420px; overflow:hidden; text-overflow:ellipsis; }
+.result-table td {
+  padding:0 10px; height:28px; line-height:28px; border-bottom:1px solid #eceff2;
+  overflow:hidden; text-overflow:ellipsis; box-sizing:border-box;
+}
 .result-table .num { text-align:right; }
-.result-table .num .cell { margin-left:auto; }
-.result-table .rownum { color:#a8b3bf; text-align:right; padding-right:8px; background:#fbfbfc; }
-.result-table th.rownum { z-index:2; }
-.result-table tr:hover td { background:#f8faff; }
-.result-table tr.selected td { background:#e8f0fe; }
-.result-table td.null .cell { color:#a8b3bf; font-style:italic; }
+.result-table .rownum {
+  color:#a8b3bf; text-align:right; padding:0 8px; background:#fbfbfc;
+  position:sticky; left:0; z-index:1; border-right:1px solid #eceff2;
+}
+.result-table th.rownum { z-index:3; background:#f8f9fb; }
+.result-table tbody tr:hover td { background:#f8faff; }
+.result-table tbody tr:hover td.rownum { background:#eef4ff; }
+.result-table tbody tr.selected td { background:#e8f0fe; }
+.result-table tbody tr.selected td.rownum { background:#dce8fc; }
+.result-table td.null { color:#a8b3bf; font-style:italic; }
+.result-table tr.vpad td {
+  padding:0 !important; border:0 !important; background:transparent !important;
+  height:auto; line-height:0; pointer-events:none;
+}
 
 .state { padding:28px 20px; color:var(--text2); font-size:13px; line-height:1.8; }
 .state.center { text-align:center; }
@@ -690,6 +718,13 @@ body.resizing { cursor:row-resize; user-select:none; }
         <div class="card-head">
           <div class="sql-tabs-bar" id="sql-tabs-bar" title="双击标签页可重命名"></div>
           <div class="toolbar">
+            <div class="editor-db-ctx" id="editor-db-ctx" title="当前操作的数据库（点击下拉快速切换）">
+              <span class="status-dot" id="ctx-dot"></span>
+              <span class="db-tag" id="ctx-db-tag" hidden></span>
+              <select id="ctx-conn-select" onchange="onEditorConnChange(this.value)" title="当前操作的数据库（点击快速切换）"></select>
+              <span class="badge ro" id="ctx-ro-badge" hidden>只读</span>
+            </div>
+            <span class="toolbar-sep" aria-hidden="true"></span>
             <button class="btn btn-ghost btn-sm" onclick="inspectTableFromEditor()" title="查看光标所在表或当前 SQL 的表结构（F4 / Ctrl+B）">表结构</button>
             <button class="btn btn-ghost btn-sm" onclick="formatSqlLines()" title="Ctrl+Alt+L">格式化</button>
             <button class="btn btn-ghost btn-sm" onclick="clearEditor()" title="Ctrl+L，可用 Ctrl+Z 撤销">清空</button>
@@ -822,7 +857,11 @@ const EXEC_HISTORY_LIMIT = 100;
 
 let schema = null;
 let schemaLoading = false;
+let schemaCache = {};        // targetKey -> indexed schema (instant DB switching)
 let session = null;          // { session_id, db_type, name, host, port, sid, database, user }
+let resultVState = null;     // virtualized result table state
+const RESULT_ROW_HEIGHT = 28;
+const RESULT_OVERSCAN = 15;
 let serverInfo = null;
 let formDbType = 'oracle';
 let sidebarTab = 'conn';     // 'conn' | 'tables' | 'history'
@@ -1213,14 +1252,17 @@ function targetOf(x) {
   return { db_type, host, port, sid, database: '', user };
 }
 
+function targetKey(x) {
+  const t = targetOf(x);
+  if (t.db_type === 'mysql' || t.db_type === 'postgres') {
+    return `${t.db_type}|${t.host}|${t.port}|${t.database}|${t.user}`;
+  }
+  return `oracle|${t.host}|${t.port}|${t.sid.toUpperCase()}|${t.user.toUpperCase()}`;
+}
+
 function sameTarget(a, b) {
   if (!a || !b) return false;
-  const x = targetOf(a), y = targetOf(b);
-  if (x.db_type !== y.db_type || x.host !== y.host || x.port !== y.port) return false;
-  if (x.db_type === 'mysql' || x.db_type === 'postgres') {
-    return x.database === y.database && x.user === y.user;
-  }
-  return x.sid.toUpperCase() === y.sid.toUpperCase() && x.user.toUpperCase() === y.user.toUpperCase();
+  return targetKey(a) === targetKey(b);
 }
 
 function addrOf(x) {
@@ -1400,6 +1442,69 @@ function connMsg(text, cls, raw) {
   el.innerHTML = esc(text) + (raw && raw !== text ? `<div class="raw">${esc(raw)}</div>` : '');
 }
 
+function updateEditorDbCtx() {
+  const box = $('editor-db-ctx');
+  const dot = $('ctx-dot');
+  const tag = $('ctx-db-tag');
+  const ro = $('ctx-ro-badge');
+  const sel = $('ctx-conn-select');
+  if (!box || !sel) return;
+
+  box.classList.toggle('connected', Boolean(session));
+  box.classList.toggle('busy', Boolean(connecting));
+  dot.className = 'status-dot' + (connecting ? ' busy' : (session ? ' on' : ''));
+  if (session) {
+    tag.textContent = dbTypeLabel(session.db_type);
+    tag.className = 'db-tag ' + session.db_type;
+    tag.hidden = false;
+    ro.hidden = !session.read_only;
+    box.title = `当前操作：${session.name}（${addrOf(session)}）${session.read_only ? ' [只读]' : ''}\n点击下拉快速切换数据库`;
+  } else {
+    tag.hidden = true;
+    ro.hidden = true;
+    box.title = '未连接数据库（点击下拉快速选择已保存的连接）';
+  }
+
+  let selectedVal = '';
+  const opts = [];
+  if (!session) {
+    opts.push('<option value="">未连接 — 选择数据库…</option>');
+  } else {
+    const activeKey = targetKey(session);
+    const hasSaved = historyCache.some(h => targetKey(h) === activeKey);
+    if (hasSaved) {
+      selectedVal = activeKey;
+    } else {
+      opts.push(`<option value="__cur__">${esc(session.name)}</option>`);
+      selectedVal = '__cur__';
+    }
+  }
+  historyCache.forEach((h) => {
+    const label = `[${dbTypeLabel(normDbType(h))}] ${h.name}${h.read_only ? ' (只读)' : ''}`;
+    opts.push(`<option value="${esc(targetKey(h))}">${esc(label)}</option>`);
+  });
+  sel.innerHTML = opts.join('');
+  sel.value = selectedVal;
+  sel.disabled = connecting || (!session && !historyCache.length);
+}
+
+async function onEditorConnChange(val) {
+  if (!val || val === '__cur__') return;
+  const h = historyCache.find(x => targetKey(x) === val);
+  if (!h) { updateEditorDbCtx(); return; }
+  if (session && sameTarget(h, session)) return;
+  fillForm(h);
+  if (!h.has_password) {
+    setSidebarTab('conn');
+    toggleForm(true);
+    connMsg('这条连接没有保存密码，请输入密码后回车', 'error');
+    $('password').focus();
+    updateEditorDbCtx();
+    return;
+  }
+  await connectWith({ ...h, password: '' });
+}
+
 function setSession(s) {
   const prevSid = session && session.session_id;
   session = s && s.session_id ? { ...s, db_type: normDbType(s) } : null;
@@ -1428,7 +1533,8 @@ function setSession(s) {
     schema = null;
   }
   if (prevSid !== nextSid) {
-    schema = null;
+    const cachedSchema = session ? (schemaCache[targetKey(session)] || null) : null;
+    schema = cachedSchema;
     schemaLoading = false;
     tableDetailCache = {};
     objectSourceCache = {};
@@ -1439,13 +1545,20 @@ function setSession(s) {
     structSubTab = 'columns';
     sourceSubTab = 'spec';
     $('tab-struct').hidden = true;
-    $('schema-count').hidden = true;
+    if (cachedSchema) {
+      const cnt = (cachedSchema.tables || []).length + (cachedSchema.routines || []).length;
+      $('schema-count').textContent = String(cnt);
+      $('schema-count').hidden = false;
+    } else {
+      $('schema-count').hidden = true;
+    }
     setBottomTab('result');
     if (!session) setSidebarTab('conn');
     renderTableList();
     syncEditorHighlight();
   }
   renderHistory(historyCache);
+  updateEditorDbCtx();
 }
 
 /** Connection to restore: the last one used in this browser, else the most recently used one. */
@@ -1500,6 +1613,7 @@ async function connectWith(info, { auto = false } = {}) {
   connecting = true;
   $('btn-connect').disabled = true;
   $('status-dot').className = 'status-dot busy';
+  updateEditorDbCtx();
   const label = info.name || addrOf(info);
   connMsg(auto ? `正在恢复上次的连接：${label}…` : `正在连接 ${label}…`);
   renderHistory(historyCache, info);
@@ -1507,7 +1621,7 @@ async function connectWith(info, { auto = false } = {}) {
     const data = await api('/api/connect', { method: 'POST', body: info });
     setSession(data);
     connMsg(auto ? `✓ 已自动连接上次的「${data.name}」` : `✓ 已连接「${data.name}」`, 'success');
-    await loadHistory();
+    loadHistory();
     loadSchema();
     editor.focus();
     return true;
@@ -1526,6 +1640,7 @@ async function connectWith(info, { auto = false } = {}) {
     connecting = false;
     $('btn-connect').disabled = false;
     renderHistory(historyCache);
+    updateEditorDbCtx();
   }
 }
 
@@ -1535,6 +1650,7 @@ function doConnect() {
 
 async function doDisconnect() {
   try { await api('/api/disconnect', { method: 'POST' }); } catch (_) { /* already gone */ }
+  schemaCache = {};
   lsSet(LS.lastConn, JSON.stringify({ none: true }));   // explicit disconnect: don't auto-reconnect
   setSession(null);
   connMsg('已断开');
@@ -1606,15 +1722,29 @@ function indexSchema(data) {
   };
 }
 
-async function loadSchema() {
+async function loadSchema({ force = false } = {}) {
   if (!session) return;
   const sid = session.session_id;
+  const tKey = targetKey(session);
+  if (!force && schemaCache[tKey]) {
+    schema = schemaCache[tKey];
+    const cnt = (schema.tables || []).length + (schema.routines || []).length;
+    $('schema-count').textContent = String(cnt);
+    $('schema-count').hidden = false;
+    schemaLoading = false;
+    renderTableList();
+    syncEditorHighlight();
+    return;
+  }
+  if (force) delete schemaCache[tKey];
   schemaLoading = true;
   renderTableList();
   try {
-    const data = await api('/api/schema?session_id=' + encodeURIComponent(sid));
+    const qs = 'session_id=' + encodeURIComponent(sid) + (force ? '&refresh=1' : '');
+    const data = await api('/api/schema?' + qs);
     if (session && session.session_id === sid) {
       schema = indexSchema(data);
+      schemaCache[tKey] = schema;
       const cnt = (schema.tables || []).length + (schema.routines || []).length;
       $('schema-count').textContent = String(cnt);
       $('schema-count').hidden = false;
@@ -1634,7 +1764,7 @@ async function refreshSchema() {
   if (!session) { toast('请先连接数据库'); return; }
   tableDetailCache = {};
   objectSourceCache = {};
-  await loadSchema();
+  await loadSchema({ force: true });
   toast('对象列表已刷新');
 }
 
@@ -2702,6 +2832,7 @@ async function loadHistory() {
     historyCache = [];
   }
   renderHistory(historyCache);
+  updateEditorDbCtx();
 }
 
 function renderHistory(history, pending) {
@@ -2858,6 +2989,7 @@ async function executeSql(page = 1, opts = {}) {
     return;
   }
 
+  const execStartedAt = performance.now();
   const requestId = startRunning(sql);
   let data;
   try {
@@ -2909,17 +3041,18 @@ async function executeSql(page = 1, opts = {}) {
         : (data.total !== null && data.total !== undefined ? `共 ${data.total} 行` : `返回 ${data.row_count} 行`));
     recordExecHistory({ sql, status: 'ok', summary, elapsed_ms: data.elapsed_ms || 0 });
   }
-  renderResult(data, sql);
+  renderResult(data, sql, { execStartedAt });
   if (data.schema_changed) {
     tableDetailCache = {};
     objectSourceCache = {};
-    loadSchema();
+    loadSchema({ force: true });
   }
 }
 
 function showResultState(kind, title, raw, sql) {
   setBottomTab('result');
   lastResult = null;
+  resultVState = null;
   hideColCommentPop(0);
   $('result-tools').hidden = true;
   $('pagination-bar').hidden = true;
@@ -2933,17 +3066,107 @@ function showResultState(kind, title, raw, sql) {
 }
 
 function showEmptyResult() {
+  resultVState = null;
   resultWrap.className = 'result-body plain';
   resultWrap.innerHTML = `<div class="state center">按 <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 执行光标所在的语句，结果会显示在这里。<br>
     双击单元格复制内容，悬停列名查看字段备注。</div>`;
 }
 
-function renderResult(data, sql) {
+function textDisplayUnits(s, cap = 46) {
+  let u = 0;
+  for (let i = 0; i < s.length; i++) {
+    u += s.charCodeAt(i) > 255 ? 2 : 1;
+    if (u >= cap) return cap;
+  }
+  return u;
+}
+
+function computeResultColWidths(data) {
+  const cols = data.columns || [];
+  const rows = data.rows || [];
+  const sampleN = Math.min(rows.length, 80);
+  const maxRowNum = (data.offset || 0) + rows.length;
+  const rowNumW = Math.max(46, String(maxRowNum).length * 8 + 22);
+  const widths = new Array(cols.length);
+  let totalWidth = rowNumW;
+
+  for (let c = 0; c < cols.length; c++) {
+    let maxU = textDisplayUnits(String(cols[c] || ''), 46);
+    for (let r = 0; r < sampleN; r++) {
+      const v = rows[r][c];
+      if (v === null || v === undefined) {
+        if (4 > maxU) maxU = 4;
+      } else {
+        const u = textDisplayUnits(String(v), 46);
+        if (u > maxU) {
+          maxU = u;
+          if (maxU >= 46) break;
+        }
+      }
+    }
+    const px = Math.max(68, Math.min(340, Math.ceil(maxU * 7.6) + 24));
+    widths[c] = px;
+    totalWidth += px;
+  }
+  return { rowNumW, widths, totalWidth };
+}
+
+function renderVirtualResultRows(force = false) {
+  const st = resultVState;
+  if (!st) return;
+  const tbody = $('result-tbody');
+  if (!tbody) return;
+
+  const totalRows = st.rows.length;
+  const viewH = resultWrap.clientHeight || 420;
+  const scrollTop = Math.max(0, resultWrap.scrollTop - 32);
+  const visibleCount = Math.ceil(viewH / RESULT_ROW_HEIGHT) + 2;
+  const start = Math.max(0, Math.floor(scrollTop / RESULT_ROW_HEIGHT) - RESULT_OVERSCAN);
+  const end = Math.min(totalRows, start + visibleCount + RESULT_OVERSCAN * 2);
+
+  if (!force && start === st.start && end === st.end) return;
+  st.start = start;
+  st.end = end;
+
+  const colSpan = st.cols.length + 1;
+  const topH = start * RESULT_ROW_HEIGHT;
+  const botH = (totalRows - end) * RESULT_ROW_HEIGHT;
+  const parts = [];
+
+  if (topH > 0) {
+    parts.push(`<tr class="vpad"><td colspan="${colSpan}" style="height:${topH}px"></td></tr>`);
+  }
+  const offset = st.offset;
+  const numeric = st.numeric;
+  const selectedRow = st.selectedRow;
+  for (let r = start; r < end; r++) {
+    const row = st.rows[r];
+    parts.push(`<tr data-r="${r}"${r === selectedRow ? ' class="selected"' : ''}><td class="rownum">${offset + r + 1}</td>`);
+    for (let c = 0; c < row.length; c++) {
+      const val = row[c];
+      if (val === null) {
+        parts.push(`<td class="null" data-c="${c}">NULL</td>`);
+      } else {
+        const s = String(val);
+        const title = s.length > 24 ? ` title="${esc(s.length > 1500 ? s.slice(0, 1500) + '…' : s)}"` : '';
+        parts.push(`<td${numeric[c] ? ' class="num"' : ''} data-c="${c}"${title}>${esc(s)}</td>`);
+      }
+    }
+    parts.push('</tr>');
+  }
+  if (botH > 0) {
+    parts.push(`<tr class="vpad"><td colspan="${colSpan}" style="height:${botH}px"></td></tr>`);
+  }
+  tbody.innerHTML = parts.join('');
+}
+
+function renderResult(data, sql, timing) {
   hideColCommentPop(0);
   const elapsed = fmtElapsed(data.elapsed_ms || 0);
 
   if (data.kind === 'dml' || data.kind === 'ddl') {
     lastResult = null;
+    resultVState = null;
     $('result-tools').hidden = true;
     $('pagination-bar').hidden = true;
     resultMsg.textContent = '耗时 ' + elapsed;
@@ -2964,10 +3187,11 @@ function renderResult(data, sql) {
   }
   parts.push('耗时 ' + elapsed);
   resultMsg.textContent = parts.join(' · ');
-  resultMsg.title = sql;
   $('result-tools').hidden = false;
 
   if (!data.rows.length) {
+    resultVState = null;
+    resultMsg.title = sql;
     resultWrap.className = 'result-body plain';
     resultWrap.innerHTML = `<div class="state center">没有数据（0 行）。列：${esc(data.columns.join(', '))}</div>`;
     renderPagination();
@@ -2975,30 +3199,37 @@ function renderResult(data, sql) {
   }
 
   const numeric = data.numeric || [];
-  let html = '<table class="result-table"><thead><tr><th class="rownum">#</th>';
-  data.columns.forEach((c, i) => {
-    html += `<th data-idx="${i}" class="${numeric[i] ? 'num' : ''}">${esc(c)}</th>`;
-  });
-  html += '</tr></thead><tbody>';
-  const offset = data.offset || 0;
-  data.rows.forEach((row, r) => {
-    html += `<tr data-r="${r}"><td class="rownum">${offset + r + 1}</td>`;
-    row.forEach((val, c) => {
-      if (val === null) {
-        html += `<td class="null" data-c="${c}"><div class="cell">NULL</div></td>`;
-      } else {
-        const s = String(val);
-        const title = s.length > 30 ? ` title="${esc(s.length > 1500 ? s.slice(0, 1500) + '…' : s)}"` : '';
-        html += `<td class="${numeric[c] ? 'num' : ''}" data-c="${c}"${title}><div class="cell">${esc(s)}</div></td>`;
-      }
-    });
-    html += '</tr>';
-  });
-  html += '</tbody></table>';
+  const { rowNumW, widths, totalWidth } = computeResultColWidths(data);
+  const colgroup = [`<col style="width:${rowNumW}px">`];
+  const ths = ['<th class="rownum">#</th>'];
+  for (let i = 0; i < data.columns.length; i++) {
+    colgroup.push(`<col style="width:${widths[i]}px">`);
+    ths.push(`<th data-idx="${i}" class="${numeric[i] ? 'num' : ''}">${esc(data.columns[i])}</th>`);
+  }
+
   resultWrap.className = 'result-body';
-  resultWrap.innerHTML = html;
+  resultWrap.innerHTML = `<table class="result-table" style="width:${totalWidth}px"><colgroup>${colgroup.join('')}</colgroup><thead><tr>${ths.join('')}</tr></thead><tbody id="result-tbody"></tbody></table>`;
   resultWrap.scrollTop = 0;
   resultWrap.scrollLeft = 0;
+
+  resultVState = {
+    cols: data.columns,
+    rows: data.rows,
+    numeric,
+    offset: data.offset || 0,
+    start: -1,
+    end: -1,
+    selectedRow: -1,
+    rafId: 0,
+  };
+  renderVirtualResultRows(true);
+
+  if (timing && timing.execStartedAt) {
+    const totalMs = Math.max(1, Math.round(performance.now() - timing.execStartedAt));
+    resultMsg.title = `数据库 ${data.elapsed_ms || 0} ms · 端到端 ${totalMs} ms\n${sql}`;
+  } else {
+    resultMsg.title = sql;
+  }
   renderPagination();
 }
 
@@ -3071,9 +3302,20 @@ async function copyText(text) {
   }
 }
 
+resultWrap.addEventListener('scroll', () => {
+  if (!resultVState || resultVState.rafId) return;
+  resultVState.rafId = requestAnimationFrame(() => {
+    if (resultVState) {
+      resultVState.rafId = 0;
+      renderVirtualResultRows(false);
+    }
+  });
+}, { passive: true });
+
 resultWrap.addEventListener('click', (e) => {
-  const tr = e.target.closest('tbody tr');
+  const tr = e.target.closest('tbody tr[data-r]');
   if (!tr) return;
+  if (resultVState) resultVState.selectedRow = parseInt(tr.dataset.r, 10);
   resultWrap.querySelectorAll('tr.selected').forEach(x => x.classList.remove('selected'));
   tr.classList.add('selected');
 });
@@ -4665,6 +4907,7 @@ function setEditorHeight(h, save) {
   const height = Math.round(Math.min(Math.max(h, MIN_EDITOR), max));
   editorBox.style.height = height + 'px';
   if (save) lsSet(LS.editorHeight, String(height));
+  if (resultVState) renderVirtualResultRows(false);
 }
 
 (function initSplitter() {

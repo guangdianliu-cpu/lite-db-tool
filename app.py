@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import atexit
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -16,6 +17,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import timedelta
 from decimal import Decimal
@@ -58,6 +60,10 @@ POOL_MAX = 4
 POOL_INCREMENT = 1
 POOL_WAIT_MS = 10_000  # give up instead of hanging when all connections are busy
 CONNECT_TIMEOUT_S = 8  # unreachable host / VPN down: fail fast instead of ~60s
+POOL_CACHE_MAX = 6  # keep recent DB pools warm for instant switching
+POOL_IDLE_RECHECK_S = 45.0  # re-verify cached pool with SELECT 1 after idle gap
+SCHEMA_CACHE_TTL_S = 300.0  # cache serialized /api/schema bytes for 5 min
+SCHEMA_CACHE_MAX = 12
 MYSQL_COUNT_TIMEOUT_S = 3.0  # avoid hanging on MySQL 5.6 derived-table materialization
 
 CELL_MAX_CHARS = 10_000  # per cell in the grid; export keeps full values
@@ -428,13 +434,26 @@ def _target(conn: ConnInfo | dict[str, Any]) -> dict[str, Any]:
     return {"db_type": "oracle", "host": host, "port": port, "sid": sid, "database": "", "user": user}
 
 
+def _target_key(conn: ConnInfo | dict[str, Any]) -> tuple[Any, ...]:
+    t = _target(conn)
+    if t["db_type"] in ("mysql", "postgres"):
+        return (t["db_type"], t["host"], t["port"], t["database"], t["user"])
+    return ("oracle", t["host"], t["port"], t["sid"].upper(), t["user"].upper())
+
+
+def _pool_cache_key(conn: ConnInfo) -> tuple[Any, ...]:
+    pwd_hash = hashlib.sha256(conn.password.encode("utf-8")).hexdigest()
+    return (_target_key(conn), pwd_hash)
+
+
+def _fast_json_response(payload: Any) -> Response:
+    """Serialize plain dict/list payloads directly in C, skipping FastAPI's jsonable_encoder."""
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return Response(content=body, media_type="application/json")
+
+
 def _same_target(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    ta, tb = _target(a), _target(b)
-    if ta["db_type"] != tb["db_type"] or ta["host"] != tb["host"] or ta["port"] != tb["port"]:
-        return False
-    if ta["db_type"] in ("mysql", "postgres"):
-        return ta["database"] == tb["database"] and ta["user"] == tb["user"]
-    return ta["sid"].upper() == tb["sid"].upper() and ta["user"].upper() == tb["user"].upper()
+    return _target_key(a) == _target_key(b)
 
 
 def saved_password(conn: ConnInfo) -> str:
@@ -671,6 +690,9 @@ class Session:
 
 SESSION: Session | None = None
 _POOL_LOCK = threading.Lock()
+_POOL_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_CACHE: OrderedDict[tuple[Any, ...], tuple[float, bytes]] = OrderedDict()
 
 # request_id → active execution handle for /api/cancel.
 # Oracle: {"db_type": "oracle", "db": conn}
@@ -740,36 +762,116 @@ def open_connection(conn: ConnInfo):
     )
 
 
-def close_pool() -> None:
-    global SESSION
-    with _POOL_LOCK:
-        old, SESSION = SESSION, None
-    if old is not None:
-        try:
-            old.pool.close(force=True)
-        except Exception:  # noqa: BLE001
-            pass
+def _close_pool_quietly(pool: Any) -> None:
+    try:
+        pool.close(force=True)
+    except Exception:  # noqa: BLE001
+        pass
 
 
-def create_session(conn: ConnInfo) -> Session:
-    """Replace any existing pool with a new one for this connection."""
-    global SESSION
-    if conn.db_type == "mysql":
-        new_pool: Any = MySQLPool(conn)
+def _probe_pool(db_type: str, pool: Any) -> None:
+    """Verify a pool can acquire a live connection and run SELECT 1."""
+    if db_type == "mysql":
         db = None
         try:
-            db = new_pool.acquire()
+            db = pool.acquire()
             cur = db.cursor()
             cur.execute("SELECT 1")
             cur.fetchone()
             cur.close()
         except Exception:
             if db is not None:
-                new_pool.release(db, discard=True)
-            new_pool.close(force=True)
+                pool.release(db, discard=True)
             raise
         else:
-            new_pool.release(db)
+            pool.release(db)
+    elif db_type == "postgres":
+        db = None
+        try:
+            db = pool.acquire()
+            with db.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        except Exception:
+            if db is not None:
+                pool.release(db, discard=True)
+            raise
+        else:
+            pool.release(db)
+    else:
+        with pool.acquire() as db:
+            cur = db.cursor()
+            cur.execute("SELECT 1 FROM DUAL")
+            cur.fetchone()
+            cur.close()
+
+
+def close_pool() -> None:
+    global SESSION
+    pools_to_close: list[Any] = []
+    seen_ids: set[int] = set()
+    with _POOL_LOCK:
+        old, SESSION = SESSION, None
+        if old is not None and id(old.pool) not in seen_ids:
+            seen_ids.add(id(old.pool))
+            pools_to_close.append(old.pool)
+        while _POOL_CACHE:
+            _, entry = _POOL_CACHE.popitem(last=False)
+            p = entry["pool"]
+            if id(p) not in seen_ids:
+                seen_ids.add(id(p))
+                pools_to_close.append(p)
+    with _SCHEMA_LOCK:
+        _SCHEMA_CACHE.clear()
+    for p in pools_to_close:
+        _close_pool_quietly(p)
+
+
+def create_session(conn: ConnInfo) -> Session:
+    """Switch to a warm cached pool when available, or create a new pool and cache it."""
+    global SESSION
+    cache_key = _pool_cache_key(conn)
+    t_key = _target_key(conn)
+    now = time.monotonic()
+
+    # Fast path: reuse a warm cached pool for this target + credentials.
+    cached_pool: Any = None
+    need_probe = False
+    with _POOL_LOCK:
+        entry = _POOL_CACHE.get(cache_key)
+        if entry is not None:
+            cached_pool = entry["pool"]
+            need_probe = (now - entry["last_used"]) > POOL_IDLE_RECHECK_S
+            _POOL_CACHE.move_to_end(cache_key)
+
+    if cached_pool is not None:
+        alive = True
+        if need_probe:
+            try:
+                _probe_pool(conn.db_type, cached_pool)
+            except Exception:  # noqa: BLE001
+                alive = False
+        if alive:
+            session = Session(conn, cached_pool)
+            with _POOL_LOCK:
+                if SESSION is not None and SESSION.pool is not cached_pool:
+                    for _e in _POOL_CACHE.values():
+                        if _e["pool"] is SESSION.pool:
+                            _e["last_used"] = time.monotonic()
+                            break
+                if cache_key in _POOL_CACHE:
+                    _POOL_CACHE[cache_key]["last_used"] = time.monotonic()
+                    _POOL_CACHE.move_to_end(cache_key)
+                SESSION = session
+            return session
+        # Cached pool died while idle: remove and recreate below.
+        with _POOL_LOCK:
+            _POOL_CACHE.pop(cache_key, None)
+        threading.Thread(target=_close_pool_quietly, args=(cached_pool,), daemon=True).start()
+
+    # Cold path: open a new pool and validate connectivity.
+    if conn.db_type == "mysql":
+        new_pool: Any = MySQLPool(conn)
     elif conn.db_type == "postgres":
         new_pool = pg_backend.PostgresPool(
             conn,
@@ -778,19 +880,6 @@ def create_session(conn: ConnInfo) -> Session:
             connect_timeout_s=CONNECT_TIMEOUT_S,
             error_cls=ToolError,
         )
-        db = None
-        try:
-            db = new_pool.acquire()
-            with db.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
-        except Exception:
-            if db is not None:
-                new_pool.release(db, discard=True)
-            new_pool.close(force=True)
-            raise
-        else:
-            new_pool.release(db)
     else:
         new_pool = oracledb.create_pool(
             user=conn.user.strip(),
@@ -799,30 +888,39 @@ def create_session(conn: ConnInfo) -> Session:
             min=POOL_MIN,
             max=POOL_MAX,
             increment=POOL_INCREMENT,
+            ping_interval=60,
             getmode=oracledb.POOL_GETMODE_TIMEDWAIT,
             wait_timeout=POOL_WAIT_MS,
         )
-        try:
-            with new_pool.acquire() as db:
-                cur = db.cursor()
-                cur.execute("SELECT 1 FROM DUAL")
-                cur.fetchone()
-                cur.close()
-        except Exception:
-            try:
-                new_pool.close(force=True)
-            except Exception:  # noqa: BLE001
-                pass
-            raise
+
+    try:
+        _probe_pool(conn.db_type, new_pool)
+    except Exception:
+        _close_pool_quietly(new_pool)
+        raise
 
     session = Session(conn, new_pool)
+    evicted: list[Any] = []
     with _POOL_LOCK:
-        old, SESSION = SESSION, session
-    if old is not None:
-        try:
-            old.pool.close(force=True)
-        except Exception:  # noqa: BLE001
-            pass
+        if SESSION is not None and SESSION.pool is not new_pool:
+            for _e in _POOL_CACHE.values():
+                if _e["pool"] is SESSION.pool:
+                    _e["last_used"] = time.monotonic()
+                    break
+        # Remove any stale entry for the same target (e.g. password changed).
+        stale_keys = [k for k in _POOL_CACHE if k[0] == t_key and k != cache_key]
+        for sk in stale_keys:
+            evicted.append(_POOL_CACHE.pop(sk)["pool"])
+        _POOL_CACHE[cache_key] = {"pool": new_pool, "last_used": time.monotonic()}
+        _POOL_CACHE.move_to_end(cache_key)
+        while len(_POOL_CACHE) > POOL_CACHE_MAX:
+            old_k, old_entry = _POOL_CACHE.popitem(last=False)
+            if old_entry["pool"] is not new_pool:
+                evicted.append(old_entry["pool"])
+        SESSION = session
+
+    for p in evicted:
+        threading.Thread(target=_close_pool_quietly, args=(p,), daemon=True).start()
     return session
 
 
@@ -1244,24 +1342,43 @@ def delete_history(index: int, name: str = ""):
 
 
 @app.get("/api/schema")
-def get_schema(session_id: str = ""):
+def get_schema(session_id: str = "", refresh: bool = False):
     """Tables/views + columns + comments for autocomplete (current schema/database only)."""
     session = require_session(session_id)
+    t_key = _target_key(session.conn)
+    now = time.monotonic()
+    if not refresh:
+        with _SCHEMA_LOCK:
+            cached = _SCHEMA_CACHE.get(t_key)
+            if cached is not None and (now - cached[0]) < SCHEMA_CACHE_TTL_S:
+                _SCHEMA_CACHE.move_to_end(t_key)
+                return Response(content=cached[1], media_type="application/json")
     try:
         if session.db_type == "mysql":
-            return _get_schema_mysql(session)
-        if session.db_type == "postgres":
-            return pg_backend.get_schema_postgres(session)
-        return _get_schema_oracle(session)
+            data = _get_schema_mysql(session)
+        elif session.db_type == "postgres":
+            data = pg_backend.get_schema_postgres(session)
+        else:
+            data = _get_schema_oracle(session)
     except ToolError:
         raise
     except Exception as exc:  # noqa: BLE001
         raise db_error(exc, session.db_type) from exc
 
+    body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with _SCHEMA_LOCK:
+        _SCHEMA_CACHE[t_key] = (time.monotonic(), body)
+        _SCHEMA_CACHE.move_to_end(t_key)
+        while len(_SCHEMA_CACHE) > SCHEMA_CACHE_MAX:
+            _SCHEMA_CACHE.popitem(last=False)
+    return Response(content=body, media_type="application/json")
+
 
 def _get_schema_oracle(session: Session) -> dict[str, Any]:
     with pooled_connection(session) as db:
         cur = db.cursor()
+        cur.arraysize = 5000
+        cur.prefetchrows = 5000
 
         tables: list[dict[str, str]] = []
         cur.execute(
@@ -2394,13 +2511,18 @@ def execute_sql(query: SqlQuery):
         )
 
     if session.db_type == "mysql":
-        return _execute_mysql(session, query, sql, keyword)
-    if session.db_type == "postgres":
-        return pg_backend.execute_postgres(
+        result = _execute_mysql(session, query, sql, keyword)
+    elif session.db_type == "postgres":
+        result = pg_backend.execute_postgres(
             session, query, sql, keyword, _RUNNING, _RUNNING_LOCK,
             _skip_rows, grid_cell, is_numeric, _elapsed_ms, ToolError, db_error,
         )
-    return _execute_oracle(session, query, sql, keyword)
+    else:
+        result = _execute_oracle(session, query, sql, keyword)
+    if result.get("schema_changed"):
+        with _SCHEMA_LOCK:
+            _SCHEMA_CACHE.pop(_target_key(session.conn), None)
+    return _fast_json_response(result)
 
 
 def _execute_oracle(session: Session, query: SqlQuery, sql: str, keyword: str = "") -> dict[str, Any]:
