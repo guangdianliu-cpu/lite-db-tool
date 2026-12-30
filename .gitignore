@@ -1,0 +1,16 @@
+# 保存的连接里有明文密码，绝不能提交
+connections.json
+connections.json.tmp
+logs/
+__pycache__/
+
+# Oracle Instant Client（约 234MB 厂商二进制）不进仓库；
+# 缺了就下载 Instant Client Basic 19（Windows x64）解压到 lib\instantclient_19_29
+lib/
+
+# IDE 和本机设置
+.idea/
+.claude/settings.local.json
+
+# 优化前的手工备份（原始版本已是仓库的第一次提交）
+_backup_*/
