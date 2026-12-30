@@ -86,8 +86,23 @@ function setEditorHeight(h, save) {
     showBanner('Oracle Instant Client 没有加载成功，Oracle 11g 等老版本会连不上（不影响 MySQL / PostgreSQL）：' + serverInfo.client_error, 'warn');
   }
 
+  const activeTab = getActiveSqlTab();
+  if (activeTab && activeTab.connTarget) {
+    if (serverInfo.connected && sameTarget(serverInfo, activeTab.connTarget)) {
+      setSession(serverInfo, { bindTab: true });
+      fillForm(serverInfo);
+      loadSchema();
+      return;
+    }
+    await activateTabConnection(activeTab);
+    return;
+  }
+  if (activeTab && activeTab.connTarget === null) {
+    updateEditorDbCtx();
+    return;
+  }
   if (serverInfo.connected) {
-    setSession(serverInfo);
+    setSession(serverInfo, { bindTab: true });
     fillForm(serverInfo);
     loadSchema();
     return;

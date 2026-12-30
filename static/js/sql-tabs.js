@@ -2,7 +2,7 @@
 
 // ── Multi-Tab SQL Editor & Execution History ───────────
 
-function makeSqlTab(title, sql = '') {
+function makeSqlTab(title, sql = '', connTarget = undefined) {
   return {
     id: 't_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     title,
@@ -10,6 +10,7 @@ function makeSqlTab(title, sql = '') {
     cursorStart: sql.length,
     cursorEnd: sql.length,
     scrollTop: 0,
+    connTarget,
   };
 }
 
@@ -47,6 +48,9 @@ function loadSqlTabs() {
           cursorStart: Number(t.cursorStart) || 0,
           cursorEnd: Number(t.cursorEnd) || 0,
           scrollTop: Number(t.scrollTop) || 0,
+          connTarget: t.connTarget === null
+            ? null
+            : (t.connTarget && t.connTarget.host ? connSnapshot(t.connTarget) : undefined),
         }));
       }
     }
@@ -69,8 +73,21 @@ function renderSqlTabs() {
   const canClose = sqlTabs.length > 1;
   bar.innerHTML = sqlTabs.map(t => {
     const active = t.id === activeSqlTabId;
-    return `<div class="sql-tab${active ? ' active' : ''}" data-tab-id="${esc(t.id)}" title="${esc(t.title)}（双击重命名，右键批量操作）">
+    const ct = t.connTarget;
+    const dt = ct ? normDbType(ct) : '';
+    const connBadge = ct
+      ? `<span class="sql-tab-dot ${dt}" title="${esc(dbTypeLabel(dt))}"></span>`
+      : '';
+    const connLabel = ct && ct.name
+      ? `<span class="sql-tab-conn">${esc(ct.name)}</span>`
+      : '';
+    const tip = ct
+      ? `${t.title} · ${ct.name || addrOf(ct)}（${addrOf(ct)}）\n双击重命名，右键批量操作`
+      : `${t.title}（双击重命名，右键批量操作）`;
+    return `<div class="sql-tab${active ? ' active' : ''}" data-tab-id="${esc(t.id)}" title="${esc(tip)}">
+      ${connBadge}
       <span class="sql-tab-title">${esc(t.title)}</span>
+      ${connLabel}
       ${canClose ? `<span class="sql-tab-close" data-close-tab="${esc(t.id)}" title="关闭标签页">×</span>` : ''}
     </div>`;
   }).join('');
@@ -81,7 +98,7 @@ function getTabSql(tab) {
   return tab.id === activeSqlTabId ? editor.value : (tab.sql || '');
 }
 
-function applyActiveTabToEditor(tab) {
+function applyActiveTabToEditor(tab, { syncConn = true } = {}) {
   activeSqlTabId = tab.id;
   editor.value = tab.sql;
   renderSqlTabs();
@@ -93,6 +110,8 @@ function applyActiveTabToEditor(tab) {
   editor.scrollTop = tab.scrollTop || 0;
   syncEditorScroll();
   syncEditorCaret();
+  if (typeof restoreTabResult === 'function') restoreTabResult(tab.id);
+  if (syncConn && typeof activateTabConnection === 'function') activateTabConnection(tab);
 }
 
 function switchSqlTab(id) {
@@ -104,9 +123,13 @@ function switchSqlTab(id) {
   saveSqlTabs();
 }
 
-function addSqlTab(initialSql = '', customTitle = '') {
+function addSqlTab(initialSql = '', customTitle = '', connTarget = undefined) {
   saveSqlTabs();
-  const tab = makeSqlTab(customTitle || nextSqlTabTitle(), initialSql);
+  const cur = getActiveSqlTab();
+  const inherited = connTarget !== undefined
+    ? connTarget
+    : (cur && cur.connTarget ? connSnapshot(cur.connTarget) : (session ? connSnapshot(session) : undefined));
+  const tab = makeSqlTab(customTitle || nextSqlTabTitle(), initialSql, inherited);
   sqlTabs.push(tab);
   applyActiveTabToEditor(tab);
   saveSqlTabs();
@@ -118,7 +141,8 @@ function duplicateSqlTab(id) {
   saveSqlTabs();
   const tab = sqlTabs.find(t => t.id === id);
   if (!tab) return;
-  const copy = makeSqlTab(nextSqlTabTitle(), tab.sql || '');
+  const copyConn = tab.connTarget ? connSnapshot(tab.connTarget) : tab.connTarget;
+  const copy = makeSqlTab(nextSqlTabTitle(), tab.sql || '', copyConn);
   const idx = sqlTabs.findIndex(t => t.id === id);
   sqlTabs.splice(idx + 1, 0, copy);
   applyActiveTabToEditor(copy);
@@ -133,6 +157,7 @@ function closeSqlTab(id) {
   const curSql = getTabSql(tab);
   if (curSql.trim() && !confirm(`关闭标签页「${tab.title}」？其中的 SQL 将不再保留。`)) return;
   sqlTabs.splice(idx, 1);
+  delete tabResults[id];
   if (activeSqlTabId === id) {
     const next = sqlTabs[Math.max(0, idx - 1)] || sqlTabs[0];
     applyActiveTabToEditor(next);
@@ -160,6 +185,7 @@ function closeSqlTabsBatch(idsToClose, preferredActiveId = '') {
   }
   const oldActiveIdx = sqlTabs.findIndex(t => t.id === activeSqlTabId);
   sqlTabs = sqlTabs.filter(t => !closeSet.has(t.id));
+  for (const id of closeSet) delete tabResults[id];
   if (closeSet.has(activeSqlTabId)) {
     const next = sqlTabs.find(t => t.id === preferredActiveId)
       || sqlTabs[Math.min(oldActiveIdx, sqlTabs.length - 1)]
@@ -218,9 +244,12 @@ function closeAllSqlTabs() {
   if (nonEmpty > 0) {
     if (!confirm(`即将关闭全部 ${sqlTabs.length} 个标签页（其中 ${nonEmpty} 个包含 SQL 内容），并新建空白标签页。确定继续吗？`)) return;
   }
-  const fresh = makeSqlTab('查询 1', '');
+  const cur = getActiveSqlTab();
+  const keepConn = cur && cur.connTarget !== undefined ? cur.connTarget : (session ? connSnapshot(session) : undefined);
+  const fresh = makeSqlTab('查询 1', '', keepConn);
   sqlTabs = [fresh];
-  applyActiveTabToEditor(fresh);
+  tabResults = {};
+  applyActiveTabToEditor(fresh, { syncConn: false });
   saveSqlTabs();
   toast('已关闭全部标签页');
 }
@@ -386,10 +415,11 @@ function updateExecHistoryBadge() {
   el.hidden = execHistory.length === 0;
 }
 
-function recordExecHistory({ sql, status, summary, elapsed_ms }) {
+function recordExecHistory({ sql, status, summary, elapsed_ms, sess = null }) {
   if (!sql || !sql.trim()) return;
-  const dbType = session ? normDbType(session) : 'oracle';
-  const connName = session ? session.name : '';
+  const s = sess || session;
+  const dbType = s ? normDbType(s) : 'oracle';
+  const connName = s ? s.name : '';
   const entry = {
     id: 'h_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     ts: Date.now(),
@@ -501,11 +531,16 @@ $('exec-hist-list').addEventListener('click', async (e) => {
     toast('已追加到当前编辑器');
     return;
   }
+  const histConnFor = (h) => {
+    if (!h || !h.connName) return undefined;
+    const hit = historyCache.find(x => x.name === h.connName && normDbType(x) === normDbType(h));
+    return hit ? connSnapshot(hit) : undefined;
+  };
   const newTab = e.target.closest('[data-h-tab]');
   if (newTab) {
     e.stopPropagation();
     const h = findItem(newTab.dataset.hTab);
-    if (h) addSqlTab(h.sql);
+    if (h) addSqlTab(h.sql, '', histConnFor(h));
     return;
   }
   const item = e.target.closest('.exec-hist-item');
@@ -515,7 +550,7 @@ $('exec-hist-list').addEventListener('click', async (e) => {
   if (!editor.value.trim()) {
     replaceEditorRange(0, editor.value.length, h.sql);
   } else {
-    addSqlTab(h.sql);
+    addSqlTab(h.sql, '', histConnFor(h));
     toast('已在新查询标签页中打开');
   }
 });

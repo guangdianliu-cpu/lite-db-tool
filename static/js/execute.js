@@ -20,10 +20,10 @@ function setRunningUi(on) {
   }
 }
 
-function startRunning(sql) {
+function startRunning(sql, tabId) {
   setBottomTab('result');
   const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  running = { requestId, startedAt: performance.now(), timer: null };
+  running = { requestId, tabId, startedAt: performance.now(), timer: null };
   setRunningUi(true);
   hideColCommentPop(0);
   $('result-tools').hidden = true;
@@ -71,29 +71,39 @@ async function executeSql(page = 1, opts = {}) {
   if (!session && !(await ensureSession())) {
     if (!historyCache.length) toggleForm(true);
     showResultState('info', historyCache.length
-      ? '还没有连接数据库：在左侧点一个保存的连接即可。'
+      ? '当前标签页未连接数据库：请在右上角下拉框或左侧选择一个连接。'
       : '还没有连接数据库：在左侧填写连接信息后点「连接」。');
     return;
   }
 
+  const execTabId = activeSqlTabId;
+  const execSession = session;
   const execStartedAt = performance.now();
-  const requestId = startRunning(sql);
+  const requestId = startRunning(sql, execTabId);
   let data;
   try {
     data = await api('/api/execute', {
       method: 'POST',
       body: {
         sql, page, page_size: currentPageSize,
-        session_id: session.session_id, request_id: requestId, confirmed: !!opts.confirmed,
+        session_id: execSession.session_id, request_id: requestId, confirmed: !!opts.confirmed,
       },
     });
   } catch (e) {
     stopRunning();
     if (e.code === 'no_session' && !opts.retried) {
-      // Server restarted or another tab disconnected: reconnect once and run again.
-      setSession(null);
-      if (await ensureSession()) return executeSql(page, { ...opts, sql, retried: true });
-      showResultState('error', '连接已失效，并且没能自动重连：请在左侧重新选择连接。', e.data && e.data.raw, sql);
+      // Server restarted or session expired: drop stale cache, reconnect this tab's DB, and retry once.
+      const staleKey = targetKey(execSession);
+      if (tabSessions[staleKey] && tabSessions[staleKey].session_id === execSession.session_id) {
+        delete tabSessions[staleKey];
+      }
+      if (activeSqlTabId === execTabId) {
+        setSession(null, { bindTab: false });
+        if (await ensureSession()) return executeSql(page, { ...opts, sql, retried: true });
+      }
+      const msg = '连接已失效，并且没能自动重连：请在右上角下拉框或左侧重新选择连接。';
+      tabResults[execTabId] = { kind: 'state', state: ['error', msg, e.data && e.data.raw, sql] };
+      if (activeSqlTabId === execTabId) showResultState('error', msg, e.data && e.data.raw, sql);
       return;
     }
     if (e.code === 'session_changed') {
@@ -106,33 +116,70 @@ async function executeSql(page = 1, opts = {}) {
       if (confirm(e.message + '\n\n' + (sql.length > 300 ? sql.slice(0, 300) + '…' : sql))) {
         return executeSql(page, { ...opts, sql, confirmed: true });
       }
-      showResultState('info', '已取消，没有执行。', '', sql);
+      tabResults[execTabId] = { kind: 'state', state: ['info', '已取消，没有执行。', '', sql] };
+      if (activeSqlTabId === execTabId) showResultState('info', '已取消，没有执行。', '', sql);
       return;
     }
     if (e.code === 'cancelled' || (e.data && (e.data.ora === 'ORA-01013' || e.data.ora === 'MYSQL-1317' || e.data.ora === 'PG-57014'))) {
-      if (page === 1) recordExecHistory({ sql, status: 'cancelled', summary: '已取消', elapsed_ms: 0 });
-      showResultState('info', '已取消执行。', '', sql);
+      if (page === 1) recordExecHistory({ sql, status: 'cancelled', summary: '已取消', elapsed_ms: 0, sess: execSession });
+      tabResults[execTabId] = { kind: 'state', state: ['info', '已取消执行。', '', sql] };
+      if (activeSqlTabId === execTabId) showResultState('info', '已取消执行。', '', sql);
       return;
     }
-    if (page === 1) recordExecHistory({ sql, status: 'error', summary: e.message, elapsed_ms: 0 });
-    showResultState('error', '执行失败：' + e.message, e.data && e.data.raw, sql);
+    if (page === 1) recordExecHistory({ sql, status: 'error', summary: e.message, elapsed_ms: 0, sess: execSession });
+    tabResults[execTabId] = { kind: 'state', state: ['error', '执行失败：' + e.message, e.data && e.data.raw, sql] };
+    if (activeSqlTabId === execTabId) showResultState('error', '执行失败：' + e.message, e.data && e.data.raw, sql);
     return;
   }
   stopRunning();
-  lastSql = sql;
   if (page === 1) {
     const summary = data.kind === 'ddl'
       ? 'DDL 成功'
       : (data.kind === 'dml'
         ? `影响 ${data.affected} 行`
         : (data.total !== null && data.total !== undefined ? `共 ${data.total} 行` : `返回 ${data.row_count} 行`));
-    recordExecHistory({ sql, status: 'ok', summary, elapsed_ms: data.elapsed_ms || 0 });
+    recordExecHistory({ sql, status: 'ok', summary, elapsed_ms: data.elapsed_ms || 0, sess: execSession });
   }
-  renderResult(data, sql, { execStartedAt });
+  tabResults[execTabId] = { kind: 'data', data, sql };
+  if (activeSqlTabId === execTabId) {
+    lastSql = sql;
+    renderResult(data, sql, { execStartedAt });
+  } else {
+    const doneTab = sqlTabs.find(t => t.id === execTabId);
+    toast(`「${doneTab ? doneTab.title : '标签页'}」执行完成`);
+  }
   if (data.schema_changed) {
-    tableDetailCache = {};
-    objectSourceCache = {};
-    loadSchema({ force: true });
+    delete schemaCache[targetKey(execSession)];
+    if (session && session.session_id === execSession.session_id) {
+      tableDetailCache = {};
+      objectSourceCache = {};
+      loadSchema({ force: true });
+    }
+  }
+}
+
+function restoreTabResult(tabId) {
+  if (running && running.tabId === tabId) return;
+  const snap = tabResults[tabId];
+  if (!snap) {
+    lastSql = '';
+    lastResult = null;
+    currentPage = 1;
+    hideColCommentPop(0);
+    $('result-tools').hidden = true;
+    $('pagination-bar').hidden = true;
+    resultMsg.textContent = '';
+    showEmptyResult();
+    return;
+  }
+  if (snap.kind === 'state') {
+    lastSql = '';
+    showResultState(...snap.state);
+    return;
+  }
+  if (snap.kind === 'data') {
+    lastSql = snap.sql;
+    renderResult(snap.data, snap.sql);
   }
 }
 

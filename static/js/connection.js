@@ -282,12 +282,49 @@ function updateEditorDbCtx() {
   sel.disabled = connecting || (!session && !historyCache.length);
 }
 
+function connSnapshot(s) {
+  if (!s || !s.host) return null;
+  return {
+    name: s.name || addrOf(s),
+    read_only: Boolean(s.read_only),
+    ...targetOf(s),
+  };
+}
+
+function getActiveSqlTab() {
+  return sqlTabs.find(t => t.id === activeSqlTabId) || null;
+}
+
 async function onEditorConnChange(val) {
   if (!val || val === '__cur__') return;
+  if (running) {
+    toast('当前有语句正在执行，请等待完成或先取消后再切换数据库');
+    updateEditorDbCtx();
+    return;
+  }
   const h = historyCache.find(x => targetKey(x) === val);
   if (!h) { updateEditorDbCtx(); return; }
-  if (session && sameTarget(h, session)) return;
+  const tab = getActiveSqlTab();
+  const tabId = tab ? tab.id : activeSqlTabId;
+  if (session && sameTarget(h, session) && Boolean(session.read_only) === Boolean(h.read_only)) {
+    if (tab && (!tab.connTarget || !sameTarget(tab.connTarget, session))) {
+      tab.connTarget = connSnapshot(session);
+      renderSqlTabs();
+      saveSqlTabs();
+    }
+    return;
+  }
   fillForm(h);
+  // Instant switch if this DB already has a live session in this browser tab.
+  const cachedSess = tabSessions[val];
+  if (cachedSess && Boolean(cachedSess.read_only) === Boolean(h.read_only)) {
+    if (tabId) delete tabResults[tabId];
+    setSession(cachedSess, { bindTab: true, forTabId: tabId });
+    if (typeof restoreTabResult === 'function') restoreTabResult(tabId);
+    loadSchema();
+    editor.focus();
+    return;
+  }
   if (!h.has_password) {
     setSidebarTab('conn');
     toggleForm(true);
@@ -296,13 +333,95 @@ async function onEditorConnChange(val) {
     updateEditorDbCtx();
     return;
   }
-  await connectWith({ ...h, password: '' });
+  const ok = await connectWith({ ...h, password: '' }, { forTabId: tabId });
+  if (ok && tabId === activeSqlTabId) {
+    delete tabResults[tabId];
+    if (typeof restoreTabResult === 'function') restoreTabResult(tabId);
+  }
 }
 
-function setSession(s) {
-  const prevSid = session && session.session_id;
-  session = s && s.session_id ? { ...s, db_type: normDbType(s) } : null;
+async function activateTabConnection(tab) {
+  if (!tab) return;
+  // Explicitly unbound/disconnected tab: show disconnected state for this tab.
+  if (tab.connTarget === null) {
+    setSession(null, { bindTab: false });
+    return;
+  }
+  // Legacy tab without connTarget yet: adopt current active session if any.
+  if (tab.connTarget === undefined) {
+    if (session) {
+      tab.connTarget = connSnapshot(session);
+      renderSqlTabs();
+      saveSqlTabs();
+    }
+    return;
+  }
+  const tKey = targetKey(tab.connTarget);
+  if (session && targetKey(session) === tKey) return;
+
+  const cachedSess = tabSessions[tKey];
+  if (cachedSess) {
+    setSession(cachedSess, { bindTab: false });
+    if (!schemaCache[tKey]) loadSchema();
+    return;
+  }
+  // Not connected yet in this browser page (e.g. after reload): auto-connect using saved password.
+  const saved = historyCache.find(h => sameTarget(h, tab.connTarget));
+  if (saved && saved.has_password) {
+    fillForm(saved);
+    await connectWith({ ...saved, password: '' }, { auto: true, forTabId: tab.id });
+    return;
+  }
+  setSession(null, { bindTab: false });
+  fillForm(tab.connTarget);
+  toast(`「${tab.title}」绑定的「${tab.connTarget.name || addrOf(tab.connTarget)}」未保存密码，请在左侧输入密码连接`);
+}
+
+function setSession(s, { bindTab = true, forTabId = '' } = {}) {
+  const prevSession = session;
+  const prevSid = prevSession && prevSession.session_id;
+  const prevKey = prevSession ? targetKey(prevSession) : '';
+  const nextSession = s && s.session_id ? { ...s, db_type: normDbType(s) } : null;
+  if (nextSession) {
+    tabSessions[targetKey(nextSession)] = nextSession;
+  }
+
+  // If this connect completed for a background tab, only bind that tab without hijacking the active one.
+  if (forTabId && forTabId !== activeSqlTabId) {
+    const bgTab = sqlTabs.find(t => t.id === forTabId);
+    if (bgTab && bindTab) {
+      bgTab.connTarget = nextSession ? connSnapshot(nextSession) : null;
+      renderSqlTabs();
+      saveSqlTabs();
+    }
+    return;
+  }
+
+  session = nextSession;
   const nextSid = session && session.session_id;
+  const nextKey = session ? targetKey(session) : '';
+
+  if (bindTab) {
+    const tab = getActiveSqlTab();
+    if (tab) {
+      // Backfill legacy sibling tabs with the previous DB before moving this tab to a new DB.
+      if (prevSession && (!session || prevKey !== nextKey)) {
+        for (const other of sqlTabs) {
+          if (other.id !== tab.id && other.connTarget === undefined) {
+            other.connTarget = connSnapshot(prevSession);
+          }
+        }
+      }
+      tab.connTarget = session ? connSnapshot(session) : null;
+      if (prevKey && prevKey !== nextKey) {
+        delete tabResults[tab.id];
+        if (typeof restoreTabResult === 'function') restoreTabResult(tab.id);
+      }
+      renderSqlTabs();
+      saveSqlTabs();
+    }
+  }
+
   const dot = $('status-dot');
   const tag = $('status-db-tag');
   if (session) {
@@ -326,19 +445,22 @@ function setSession(s) {
     document.title = 'DB Tool · Oracle / MySQL / PostgreSQL';
     schema = null;
   }
-  if (prevSid !== nextSid) {
-    const cachedSchema = session ? (schemaCache[targetKey(session)] || null) : null;
+  if (prevSid !== nextSid || prevKey !== nextKey) {
+    const cachedSchema = session ? (schemaCache[nextKey] || null) : null;
     schema = cachedSchema;
     schemaLoading = false;
-    tableDetailCache = {};
-    objectSourceCache = {};
-    selectedTableName = '';
-    selectedObjectKey = '';
-    currentTableDetail = null;
-    currentObjectSource = null;
-    structSubTab = 'columns';
-    sourceSubTab = 'spec';
-    $('tab-struct').hidden = true;
+    if (prevKey !== nextKey) {
+      tableDetailCache = {};
+      objectSourceCache = {};
+      selectedTableName = '';
+      selectedObjectKey = '';
+      currentTableDetail = null;
+      currentObjectSource = null;
+      structSubTab = 'columns';
+      sourceSubTab = 'spec';
+      $('tab-struct').hidden = true;
+      setBottomTab('result');
+    }
     if (cachedSchema) {
       const cnt = (cachedSchema.tables || []).length + (cachedSchema.routines || []).length;
       $('schema-count').textContent = String(cnt);
@@ -346,8 +468,7 @@ function setSession(s) {
     } else {
       $('schema-count').hidden = true;
     }
-    setBottomTab('result');
-    if (!session) setSidebarTab('conn');
+    if (!session && !sidebarCollapsed) setSidebarTab('conn');
     renderTableList();
     syncEditorHighlight();
   }
@@ -396,7 +517,7 @@ async function testConnection() {
 }
 
 /** Connect; an empty password means "use the one saved for this target" (checked server-side). */
-async function connectWith(info, { auto = false } = {}) {
+async function connectWith(info, { auto = false, forTabId = '' } = {}) {
   if (connecting) return false;
   const err = validateConnInfo(info);
   if (err) {
@@ -404,31 +525,30 @@ async function connectWith(info, { auto = false } = {}) {
     connMsg(err, 'error');
     return false;
   }
+  const targetTabId = forTabId || activeSqlTabId;
   connecting = true;
   $('btn-connect').disabled = true;
   $('status-dot').className = 'status-dot busy';
   updateEditorDbCtx();
   const label = info.name || addrOf(info);
-  connMsg(auto ? `正在恢复上次的连接：${label}…` : `正在连接 ${label}…`);
+  connMsg(auto ? `正在恢复连接：${label}…` : `正在连接 ${label}…`);
   renderHistory(historyCache, info);
   try {
     const data = await api('/api/connect', { method: 'POST', body: info });
-    setSession(data);
-    connMsg(auto ? `✓ 已自动连接上次的「${data.name}」` : `✓ 已连接「${data.name}」`, 'success');
+    setSession(data, { bindTab: true, forTabId: targetTabId });
+    connMsg(auto ? `✓ 已自动连接「${data.name}」` : `✓ 已连接「${data.name}」`, 'success');
     loadHistory();
-    loadSchema();
-    editor.focus();
+    if (targetTabId === activeSqlTabId) {
+      loadSchema();
+      editor.focus();
+    }
     return true;
   } catch (e) {
-    // A failed connect leaves the server's previous session as it was: show that one.
-    let st = null;
-    try { st = await api('/api/status'); } catch (_) { /* offline banner is shown */ }
-    setSession(st && st.connected ? st : null);
     if (e.code === 'password_required') {
       toggleForm(true);
       $('password').focus();
     }
-    connMsg((auto ? '自动连接上次的连接失败：' : '✗ ') + e.message, 'error', e.data && e.data.raw);
+    connMsg((auto ? '自动连接失败：' : '✗ ') + e.message, 'error', e.data && e.data.raw);
     return false;
   } finally {
     connecting = false;
@@ -443,21 +563,37 @@ function doConnect() {
 }
 
 async function doDisconnect() {
-  try { await api('/api/disconnect', { method: 'POST' }); } catch (_) { /* already gone */ }
-  schemaCache = {};
-  lsSet(LS.lastConn, JSON.stringify({ none: true }));   // explicit disconnect: don't auto-reconnect
-  setSession(null);
-  connMsg('已断开');
+  const cur = session;
+  const curTab = getActiveSqlTab();
+  const curKey = cur ? targetKey(cur) : '';
+  const usedByOtherTab = Boolean(
+    curKey && sqlTabs.some(t => (!curTab || t.id !== curTab.id) && t.connTarget && targetKey(t.connTarget) === curKey)
+  );
+  if (cur && !usedByOtherTab) {
+    delete tabSessions[curKey];
+    delete schemaCache[curKey];
+    try {
+      await api('/api/disconnect', { method: 'POST', body: { session_id: cur.session_id } });
+    } catch (_) { /* already gone */ }
+  }
+  setSession(null, { bindTab: true });
+  const anyBound = sqlTabs.some(t => Boolean(t.connTarget));
+  if (!anyBound) {
+    lsSet(LS.lastConn, JSON.stringify({ none: true }));   // explicit disconnect: don't auto-reconnect
+  }
+  connMsg(usedByOtherTab ? '当前标签页已断开（其他标签页的连接保持不受影响）' : '已断开');
 }
 
-/** Session lost (server restarted, etc.): reconnect to the last connection if its password is saved. */
+/** Session lost (server restarted, etc.): reconnect the active tab's DB (or last connection) if password is saved. */
 async function ensureSession() {
   if (session) return true;
-  const last = lastConnTarget();
-  const entry = last && historyCache.find(h => sameTarget(h, last));
+  const tab = getActiveSqlTab();
+  if (tab && tab.connTarget === null) return false;
+  const target = (tab && tab.connTarget) || lastConnTarget();
+  const entry = target && historyCache.find(h => sameTarget(h, target));
   if (!entry || !entry.has_password) return false;
   fillForm(entry);
-  return connectWith({ ...entry, password: '' }, { auto: true });
+  return connectWith({ ...entry, password: '' }, { auto: true, forTabId: tab ? tab.id : '' });
 }
 
 function indexSchema(data) {
@@ -624,9 +760,21 @@ $('history-section').addEventListener('click', async (e) => {
   }
   const item = e.target.closest('.history-item');
   if (!item) return;
+  if (running) {
+    toast('当前有语句正在执行，请等待完成或先取消后再切换数据库');
+    return;
+  }
   const h = historyCache[parseInt(item.dataset.idx, 10)];
   if (!h) return;
   fillForm(h);
+  const hKey = targetKey(h);
+  const cachedSess = tabSessions[hKey];
+  if (cachedSess && Boolean(cachedSess.read_only) === Boolean(h.read_only)) {
+    setSession(cachedSess, { bindTab: true, forTabId: activeSqlTabId });
+    loadSchema();
+    editor.focus();
+    return;
+  }
   if (!h.has_password) {
     toggleForm(true);
     connMsg('这条连接没有保存密码，请输入密码后回车', 'error');

@@ -57,3 +57,7 @@ class ExportQuery(BaseModel):
 
 class CancelRequest(BaseModel):
     request_id: str
+
+
+class DisconnectRequest(BaseModel):
+    session_id: str = ""

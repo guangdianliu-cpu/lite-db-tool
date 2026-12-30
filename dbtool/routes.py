@@ -34,7 +34,13 @@ from dbtool.history import (
     target_key,
     write_history,
 )
-from dbtool.models import CancelRequest, ConnInfo, ExportQuery, SqlQuery
+from dbtool.models import (
+    CancelRequest,
+    ConnInfo,
+    DisconnectRequest,
+    ExportQuery,
+    SqlQuery,
+)
 from dbtool.pools import kill_mysql_thread, open_connection
 from dbtool.sessions import (
     RUNNING,
@@ -42,6 +48,7 @@ from dbtool.sessions import (
     SCHEMA_CACHE,
     SCHEMA_LOCK,
     close_pool,
+    close_session,
     create_session,
     prepare_conn,
     require_session,
@@ -126,8 +133,11 @@ def connect(conn: ConnInfo):
 
 
 @router.post("/api/disconnect")
-def disconnect():
-    close_pool()
+def disconnect(req: DisconnectRequest | None = None):
+    if req and req.session_id:
+        close_session(req.session_id)
+    else:
+        close_pool()
     return {"ok": True}
 
 

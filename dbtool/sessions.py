@@ -19,6 +19,7 @@ from dbtool.config import (
     POOL_MAX,
     POOL_MIN,
     POOL_WAIT_MS,
+    SESSION_MAX,
 )
 from dbtool.errors import ToolError
 from dbtool.history import (
@@ -57,6 +58,7 @@ class Session:
 
 
 SESSION: Session | None = None
+_SESSIONS: OrderedDict[str, Session] = OrderedDict()
 _POOL_LOCK = threading.Lock()
 _POOL_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 SCHEMA_LOCK = threading.Lock()
@@ -150,6 +152,25 @@ def _probe_pool(db_type: str, pool: Any) -> None:
             cur.close()
 
 
+def close_session(session_id: str) -> None:
+    """Close a single session without disrupting other active browser/SQL tabs."""
+    global SESSION
+    pool_to_close: Any = None
+    with _POOL_LOCK:
+        old = _SESSIONS.pop(session_id, None)
+        if SESSION is not None and SESSION.id == session_id:
+            SESSION = next(reversed(_SESSIONS.values()), None)
+        if old is not None:
+            still_used = any(s.pool is old.pool for s in _SESSIONS.values())
+            if not still_used:
+                drop_keys = [k for k, v in _POOL_CACHE.items() if v["pool"] is old.pool]
+                for k in drop_keys:
+                    _POOL_CACHE.pop(k, None)
+                pool_to_close = old.pool
+    if pool_to_close is not None:
+        threading.Thread(target=_close_pool_quietly, args=(pool_to_close,), daemon=True).start()
+
+
 def close_pool() -> None:
     global SESSION
     pools_to_close: list[Any] = []
@@ -159,6 +180,11 @@ def close_pool() -> None:
         if old is not None and id(old.pool) not in seen_ids:
             seen_ids.add(id(old.pool))
             pools_to_close.append(old.pool)
+        for s in _SESSIONS.values():
+            if id(s.pool) not in seen_ids:
+                seen_ids.add(id(s.pool))
+                pools_to_close.append(s.pool)
+        _SESSIONS.clear()
         while _POOL_CACHE:
             _, entry = _POOL_CACHE.popitem(last=False)
             p = entry["pool"]
@@ -171,9 +197,17 @@ def close_pool() -> None:
         _close_pool_quietly(p)
 
 
+def _register_session_locked(session: Session) -> None:
+    global SESSION
+    _SESSIONS[session.id] = session
+    _SESSIONS.move_to_end(session.id)
+    while len(_SESSIONS) > SESSION_MAX:
+        _SESSIONS.popitem(last=False)
+    SESSION = session
+
+
 def create_session(conn: ConnInfo) -> Session:
     """Switch to a warm cached pool when available, or create a new pool and cache it."""
-    global SESSION
     cache_key = pool_cache_key(conn)
     t_key = target_key(conn)
     now = time.monotonic()
@@ -206,11 +240,14 @@ def create_session(conn: ConnInfo) -> Session:
                 if cache_key in _POOL_CACHE:
                     _POOL_CACHE[cache_key]["last_used"] = time.monotonic()
                     _POOL_CACHE.move_to_end(cache_key)
-                SESSION = session
+                _register_session_locked(session)
             return session
         # Cached pool died while idle: remove and recreate below.
         with _POOL_LOCK:
             _POOL_CACHE.pop(cache_key, None)
+            dead_sids = [sid for sid, s in _SESSIONS.items() if s.pool is cached_pool]
+            for sid in dead_sids:
+                _SESSIONS.pop(sid, None)
         threading.Thread(target=_close_pool_quietly, args=(cached_pool,), daemon=True).start()
 
     # Cold path: open a new pool and validate connectivity.
@@ -248,14 +285,20 @@ def create_session(conn: ConnInfo) -> Session:
         # Remove any stale entry for the same target (e.g. password changed).
         stale_keys = [k for k in _POOL_CACHE if k[0] == t_key and k != cache_key]
         for sk in stale_keys:
-            evicted.append(_POOL_CACHE.pop(sk)["pool"])
+            stale_pool = _POOL_CACHE.pop(sk)["pool"]
+            evicted.append(stale_pool)
+            for sid in [sid for sid, s in _SESSIONS.items() if s.pool is stale_pool]:
+                _SESSIONS.pop(sid, None)
         _POOL_CACHE[cache_key] = {"pool": new_pool, "last_used": time.monotonic()}
         _POOL_CACHE.move_to_end(cache_key)
-        while len(_POOL_CACHE) > POOL_CACHE_MAX:
-            old_k, old_entry = _POOL_CACHE.popitem(last=False)
-            if old_entry["pool"] is not new_pool:
-                evicted.append(old_entry["pool"])
-        SESSION = session
+        _register_session_locked(session)
+        live_pool_ids = {id(s.pool) for s in _SESSIONS.values()} | {id(new_pool)}
+        if len(_POOL_CACHE) > POOL_CACHE_MAX:
+            for old_k in list(_POOL_CACHE.keys()):
+                if len(_POOL_CACHE) <= POOL_CACHE_MAX:
+                    break
+                if id(_POOL_CACHE[old_k]["pool"]) not in live_pool_ids:
+                    evicted.append(_POOL_CACHE.pop(old_k)["pool"])
 
     for p in evicted:
         threading.Thread(target=_close_pool_quietly, args=(p,), daemon=True).start()
@@ -263,18 +306,21 @@ def create_session(conn: ConnInfo) -> Session:
 
 
 def require_session(expected_id: str = "") -> Session:
-    """The page sends the session it believes it is on; refuse to run on another DB."""
-    session = SESSION
+    """Resolve the requested session_id (supporting independent DB connections per tab/window)."""
+    with _POOL_LOCK:
+        if expected_id:
+            session = _SESSIONS.get(expected_id)
+            if session is None:
+                raise ToolError("当前连接会话已失效，请重新连接", status=409, code="no_session")
+            _SESSIONS.move_to_end(expected_id)
+            for entry in _POOL_CACHE.values():
+                if entry["pool"] is session.pool:
+                    entry["last_used"] = time.monotonic()
+                    break
+            return session
+        session = SESSION
     if session is None:
         raise ToolError("还没有连接数据库", status=409, code="no_session")
-    if expected_id and expected_id != session.id:
-        raise ToolError(
-            f"当前连接已切换为「{session.name}」（可能是在其他标签页切换的），"
-            "为避免在错误的库上执行，本次没有执行。确认连接后请重新执行。",
-            status=409,
-            code="session_changed",
-            session=session.describe(),
-        )
     return session
 
 
